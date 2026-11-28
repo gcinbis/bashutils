@@ -1,0 +1,1415 @@
+#!/usr/bin/env python3
+# Gokberk Cinbis and Perplexity, March 2026
+import hashlib
+import hmac
+import html
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import re
+import urllib.parse
+import urllib.request
+
+def get_markdown_title(filepath):
+    """
+    Extracts the markdown title using the following heuristics:
+
+    We look for the FIRST line that is either:
+        1. Underlined with === (Setext style)
+        2. An H1 (# Title) that doesn't look like a long instruction paragraph.
+    """
+    with open(filepath, 'r', encoding='utf-8') as f:
+        content = f.read()
+    
+    # Perplexity reports usually have a prompt/logo first, then the real title.
+    
+    lines = content.splitlines()
+    for i, line in enumerate(lines):
+        clean_line = line.strip()
+        
+        # Check for Setext style (Title followed by ===)
+        # This is exactly what is in your example: "Daily ML/RL/Robotics..."
+        if i + 1 < len(lines) and re.match(r'^=+$', lines[i+1].strip()):
+            if 0 < len(clean_line) < 200: # Sanity check on length
+                return clean_line
+        
+        # Check for standard H1 (# Title)
+        h1_match = re.match(r'^#\s+(.+)', clean_line)
+        if h1_match:
+            title_text = h1_match.group(1).strip()
+            # If it's a massive paragraph (like your error showed), it's likely the prompt.
+            # Real titles are usually under 150-200 chars.
+            if len(title_text) < 200:
+                return title_text
+
+    return "Unknown (md2notionquick import)"
+
+
+def get_clipboard_command():
+    """Detect and return the appropriate clipboard command for the current OS."""
+    if shutil.which("pbpaste"):
+        return ["pbpaste"]
+    elif shutil.which("xclip"):
+        return ["xclip", "-selection", "clipboard", "-o"]
+    elif shutil.which("xsel"):
+        return ["xsel", "--clipboard", "--output"]
+    return None
+
+
+CHAT_SHARE_HOSTS = {
+    "chatgpt.com",
+    "www.chatgpt.com",
+    "chat.openai.com",
+    "share.chatgpt.com",
+    "gemini.google.com",
+    "bard.google.com",
+    "g.co",
+    "perplexity.ai",
+    "www.perplexity.ai",
+    "pplx.ai",
+    "claude.ai",
+    "www.claude.ai",
+}
+
+
+def is_chat_share_url(value):
+    """Return True if value looks like a supported AI chat share URL (not a Notion URL)."""
+    s = value.strip()
+    if not re.match(r"^https?://", s, re.IGNORECASE):
+        return False
+    parsed = urllib.parse.urlparse(s)
+    host = parsed.netloc.lower()
+    if host not in CHAT_SHARE_HOSTS:
+        return False
+    if host == "g.co" and "/gemini/share/" not in parsed.path:
+        return False
+    return True
+
+
+def find_chatlink2md():
+    """Locate the chatlink2md executable alongside this script or on PATH."""
+    sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chatlink2md")
+    if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
+        return sibling
+    found = shutil.which("chatlink2md")
+    if found:
+        return found
+    raise RuntimeError("chatlink2md executable not found alongside md2notionquick or on PATH.")
+
+
+def fetch_markdown_from_url(url, extra_args=None):
+    """Fetch a shared chat conversation as Markdown using chatlink2md."""
+    cmd = [find_chatlink2md(), "--stdout"]
+    if extra_args:
+        cmd.extend(extra_args)
+    cmd.append(url)
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(detail or f"chatlink2md exited with status {proc.returncode}")
+    if not proc.stdout.strip():
+        raise RuntimeError(f"chatlink2md returned empty output for {url}")
+    return proc.stdout
+
+
+def extract_markdown_title_from_text(content):
+    """Extract the first Setext or H1 title from markdown text."""
+    lines = content.splitlines()
+    for i, line in enumerate(lines):
+        clean_line = line.strip()
+        if i + 1 < len(lines) and re.match(r"^=+$", lines[i + 1].strip()):
+            if 0 < len(clean_line) < 200:
+                return clean_line
+        h1_match = re.match(r"^#\s+(.+)", clean_line)
+        if h1_match:
+            title_text = h1_match.group(1).strip()
+            if len(title_text) < 200:
+                return title_text
+    return "Unknown (md2notionquick import)"
+
+
+def normalize_notion_target(target):
+    """Reduce a Notion page/database URL to its ID; md2notionpage only parses URLs with a #block fragment."""
+    if not re.match(r'^https?://', target):
+        return target
+    parsed = urllib.parse.urlparse(target)
+    if len(parsed.fragment) >= 32:
+        return target
+    ids = re.findall(r'[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}', parsed.path)
+    return ids[-1] if ids else target
+
+
+def get_title_property_name(database_id, default="Title"):
+    """Look up the name of a Notion database's title property; fall back to default on any failure."""
+    secret = os.environ.get("NOTION_SECRET")
+    if not secret:
+        return default
+    req = urllib.request.Request(
+        f"https://api.notion.com/v1/databases/{database_id}",
+        headers={"Authorization": f"Bearer {secret}", "Notion-Version": "2022-06-28"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            props = json.load(resp).get("properties", {})
+    except Exception as e:
+        print(f"[warn] could not read database schema ({e}); using title property {default!r}")
+        return default
+    for name, prop in props.items():
+        if prop.get("type") == "title":
+            return name
+    return default
+
+
+def run(cmd, **kwargs):
+    """Run a command, raising on non-zero exit."""
+    subprocess.run(cmd, check=True, **kwargs)
+
+
+def prompt_remove(path):
+    """Interactively prompt the user before removing a file (mirrors `rm -i`)."""
+    if not os.path.exists(path):
+        return
+    try:
+        answer = input(f"remove {path!r}? ").strip().lower()
+        if answer in ("y", "yes"):
+            os.remove(path)
+    except (EOFError, KeyboardInterrupt):
+        print()
+
+
+_CSS_BASE = """
+  *, *::before, *::after { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #f0f0f2;
+    margin: 0;
+    padding: 2.5rem 1rem;
+    color: #1a1a1a;
+  }
+  .card {
+    background: #fff;
+    border-radius: 10px;
+    box-shadow: 0 2px 14px rgba(0,0,0,0.09);
+    margin: 0 auto;
+    padding: 2rem 2.25rem;
+  }
+  h1 { font-size: 1.3rem; margin: 0 0 1.75rem; color: #111; letter-spacing: -0.01em; }
+  label { display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 0.3rem; color: #555; text-transform: uppercase; letter-spacing: 0.04em; }
+  input[type=text], input[type=password], select, textarea {
+    width: 100%;
+    border: 1px solid #d4d4d8;
+    border-radius: 6px;
+    padding: 0.55rem 0.75rem;
+    font-size: 0.95rem;
+    font-family: inherit;
+    outline: none;
+    background: #fafafa;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  input[type=text]:focus, input[type=password]:focus, select:focus, textarea:focus {
+    border-color: #6366f1;
+    background: #fff;
+  }
+  .field { margin-bottom: 1.25rem; }
+  button {
+    background: #6366f1;
+    color: #fff;
+    border: none;
+    border-radius: 6px;
+    padding: 0.6rem 1.5rem;
+    font-size: 0.93rem;
+    font-weight: 600;
+    cursor: pointer;
+    letter-spacing: 0.01em;
+    transition: background 0.15s;
+  }
+  button:hover:not(:disabled) { background: #4f46e5; }
+  button:disabled { background: #a5b4fc; cursor: not-allowed; }
+"""
+
+
+def _login_html(error=""):
+    error_block = f'<p class="errmsg">{error}</p>' if error else ""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>md2notion — sign in</title>
+<style>
+{_CSS_BASE}
+  .card {{ max-width: 340px; }}
+  .errmsg {{ color: #7f1d1d; background: #fef2f2; border: 1px solid #fca5a5; border-radius: 6px; padding: 0.6rem 0.85rem; font-size: 0.875rem; margin-bottom: 1.1rem; }}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>md2notion</h1>
+  {error_block}
+  <form method="POST" action="/login">
+    <div class="field">
+      <label for="pwd">Password</label>
+      <input type="password" id="pwd" name="pwd" autofocus required>
+    </div>
+    <button type="submit">Sign in</button>
+  </form>
+</div>
+</body>
+</html>"""
+
+
+_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>md2notion</title>
+<style>""" + _CSS_BASE + """
+  .card { max-width: 760px; }
+  textarea {
+    resize: vertical;
+    min-height: 280px;
+    font-family: 'SF Mono', 'Fira Code', 'Cascadia Code', monospace;
+    font-size: 0.83rem;
+    line-height: 1.55;
+  }
+  .row { display: flex; gap: 1rem; align-items: flex-end; }
+  .row .field { flex: 1; margin-bottom: 0; }
+  .row .field-narrow { flex: 0 0 170px; margin-bottom: 0; }
+  .actions { margin-top: 0.25rem; display: flex; gap: 0.75rem; align-items: center; }
+  #result {
+    margin-top: 1.25rem;
+    padding: 0.8rem 1rem;
+    border-radius: 6px;
+    font-size: 0.875rem;
+    display: none;
+  }
+  #result.success { background: #ecfdf5; color: #064e3b; border: 1px solid #6ee7b7; }
+  #result.error   { background: #fef2f2; color: #7f1d1d; border: 1px solid #fca5a5; }
+  #result a { color: inherit; font-weight: 600; text-decoration: underline; }
+  pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: inherit; }
+  .sep { border: none; border-top: 1px solid #e4e4e7; margin: 1.5rem 0 1.25rem; }
+
+  /* Drag and drop & file queue styles */
+  .dropzone {
+    border: 2px dashed #c7d2fe;
+    background: #f8faff;
+    border-radius: 8px;
+    padding: 1.25rem 1rem;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+    user-select: none;
+  }
+  .dropzone:hover, .dropzone.dragover {
+    border-color: #6366f1;
+    background: #eef2ff;
+  }
+  .dropzone.dragover {
+    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2);
+  }
+  .dropzone-icon {
+    display: block;
+    margin: 0 auto 0.4rem;
+    color: #6366f1;
+  }
+  .dropzone-text {
+    font-size: 0.92rem;
+    color: #374151;
+  }
+  .browse-link {
+    color: #4f46e5;
+    font-weight: 600;
+    text-decoration: underline;
+  }
+  .dropzone-hint {
+    font-size: 0.78rem;
+    color: #6b7280;
+    margin-top: 0.3rem;
+  }
+  .file-queue {
+    margin-top: 0.75rem;
+    background: #f9fafb;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    padding: 0.75rem;
+  }
+  .file-queue-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 0.5rem;
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: #4b5563;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .btn-text {
+    background: none;
+    border: none;
+    color: #ef4444;
+    padding: 0;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-text:hover { color: #b91c1c; text-decoration: underline; background: none; }
+  .file-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+  .file-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.4rem 0.6rem;
+    background: #fff;
+    border: 1px solid #e5e7eb;
+    border-radius: 5px;
+    font-size: 0.84rem;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .file-item:hover { background: #f3f4f6; }
+  .file-item.active {
+    border-color: #6366f1;
+    background: #eef2ff;
+  }
+  .file-item-info {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+  }
+  .file-item-name {
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .file-item-size {
+    color: #9ca3af;
+    font-size: 0.76rem;
+    white-space: nowrap;
+  }
+  .file-item-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin-left: 0.5rem;
+  }
+  .file-status {
+    font-size: 0.72rem;
+    padding: 0.1rem 0.4rem;
+    border-radius: 4px;
+    font-weight: 600;
+  }
+  .file-status.pending { background: #f3f4f6; color: #4b5563; }
+  .file-status.uploading { background: #dbeafe; color: #1e40af; }
+  .file-status.done { background: #d1fae5; color: #065f46; }
+  .file-status.error { background: #fee2e2; color: #991b1b; }
+  .file-remove {
+    background: none;
+    border: none;
+    color: #9ca3af;
+    cursor: pointer;
+    padding: 0 0.2rem;
+    font-size: 1.1rem;
+    line-height: 1;
+  }
+  .file-remove:hover { color: #ef4444; background: none; }
+  .btn-secondary { background: #059669; }
+  .btn-secondary:hover:not(:disabled) { background: #047857; }
+  .btn-muted { background: #6b7280; margin-left: auto; }
+  .btn-muted:hover:not(:disabled) { background: #4b5563; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>md2notion</h1>
+  <form id="form">
+    <div class="row">
+      <div class="field">
+        <label for="target">Target URL or ID</label>
+        <input type="text" id="target" name="target" value="__DEFAULT_TARGET__" placeholder="Notion page, block, or database URL / ID" required>
+      </div>
+      <div class="field-narrow">
+        <label for="parent_type">Type</label>
+        <select id="parent_type" name="parent_type">
+          <option value="page" __SELECTED_PAGE__>Page / Block</option>
+          <option value="database" __SELECTED_DB__>Database</option>
+        </select>
+      </div>
+    </div>
+    <div class="field" id="title-field" style="margin-top: 1rem; margin-bottom: 0">
+      <label for="title">Page title</label>
+      <input type="text" id="title" name="title" placeholder="Empty: auto-detect from # heading or file name, else &quot;Unknown (md2notionquick import)&quot;">
+    </div>
+    <hr class="sep">
+    <div class="field">
+      <label for="chat-url">Import from Chat URL (ChatGPT, Gemini, Perplexity, Claude)</label>
+      <div class="row" style="align-items: stretch;">
+        <div class="field">
+          <input type="text" id="chat-url" placeholder="https://chatgpt.com/share/... or gemini.google.com / perplexity.ai / claude.ai">
+        </div>
+        <button type="button" id="fetch-url-btn" class="btn-secondary">Fetch URL</button>
+      </div>
+    </div>
+    <div class="field">
+      <label>Markdown File(s)</label>
+      <div id="dropzone" class="dropzone">
+        <svg class="dropzone-icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+          <polyline points="14 2 14 8 20 8"></polyline>
+          <line x1="12" y1="18" x2="12" y2="12"></line>
+          <line x1="9" y1="15" x2="15" y2="15"></line>
+        </svg>
+        <div class="dropzone-text">
+          <strong>Drag &amp; drop .md file(s) here</strong>, or <span class="browse-link">browse</span>
+        </div>
+        <div class="dropzone-hint">Supports .md, .markdown, and text files</div>
+        <input type="file" id="file-input" accept=".md,.markdown,.txt,text/markdown,text/plain" multiple style="display:none">
+      </div>
+      <div id="file-queue" class="file-queue" style="display:none">
+        <div class="file-queue-header">
+          <span id="queue-count">0 files</span>
+          <button type="button" id="clear-all-btn" class="btn-text">Clear all</button>
+        </div>
+        <div id="file-list" class="file-list"></div>
+      </div>
+    </div>
+    <div class="field">
+      <label for="markdown">Markdown content</label>
+      <textarea id="markdown" name="markdown" placeholder="Paste markdown here or drop file(s) above…" required></textarea>
+    </div>
+    <div class="actions">
+      <button type="submit" id="btn">Send to Notion</button>
+      <button type="button" id="send-all-btn" class="btn-secondary" style="display:none">Send All Files</button>
+      <button type="button" id="clear-page-btn" class="btn-muted">Clear page</button>
+    </div>
+  </form>
+  <div id="result"><pre id="result-text"></pre></div>
+</div>
+<script>
+  const dropzone = document.getElementById('dropzone');
+  const fileInput = document.getElementById('file-input');
+  const fileQueue = document.getElementById('file-queue');
+  const fileList = document.getElementById('file-list');
+  const queueCount = document.getElementById('queue-count');
+  const clearAllBtn = document.getElementById('clear-all-btn');
+  const textarea = document.getElementById('markdown');
+  const targetInput = document.getElementById('target');
+  const parentTypeSelect = document.getElementById('parent_type');
+  const submitBtn = document.getElementById('btn');
+  const sendAllBtn = document.getElementById('send-all-btn');
+  const result = document.getElementById('result');
+  const resultText = document.getElementById('result-text');
+  const form = document.getElementById('form');
+  const titleField = document.getElementById('title-field');
+  const titleInput = document.getElementById('title');
+  const clearPageBtn = document.getElementById('clear-page-btn');
+  const chatUrlInput = document.getElementById('chat-url');
+  const fetchUrlBtn = document.getElementById('fetch-url-btn');
+
+  const URL_RE = /https?:\\/\\/[^\\s<>"']+/g;
+
+  // Set the result text, turning URLs into clickable links.
+  function setResultText(text) {
+    resultText.textContent = '';
+    let last = 0;
+    for (const m of text.matchAll(URL_RE)) {
+      resultText.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const a = document.createElement('a');
+      a.href = m[0];
+      a.textContent = m[0];
+      a.target = '_blank';
+      a.rel = 'noopener';
+      resultText.appendChild(a);
+      last = m.index + m[0].length;
+    }
+    resultText.appendChild(document.createTextNode(text.slice(last)));
+  }
+
+  let queue = [];
+  let activeFileIndex = -1;
+
+  try {
+    const savedTarget = localStorage.getItem('md2notion_target');
+    if (savedTarget !== null && savedTarget.trim() !== '') {
+      targetInput.value = savedTarget;
+    }
+    const savedType = localStorage.getItem('md2notion_parent_type');
+    if (savedType !== null) {
+      parentTypeSelect.value = savedType;
+    }
+  } catch (e) {}
+
+  targetInput.addEventListener('input', () => {
+    try { localStorage.setItem('md2notion_target', targetInput.value); } catch (e) {}
+  });
+  function updateTitleVisibility() {
+    titleField.style.display = (parentTypeSelect.value === 'database') ? '' : 'none';
+  }
+  updateTitleVisibility();
+
+  parentTypeSelect.addEventListener('change', () => {
+    updateTitleVisibility();
+    try { localStorage.setItem('md2notion_parent_type', parentTypeSelect.value); } catch (e) {}
+  });
+
+  function extractTitle(text, filename) {
+    const lines = text.split(/\\r?\\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (i + 1 < lines.length && /^=+$/.test(lines[i + 1].trim()) && line.length > 0 && line.length < 200) {
+        return line;
+      }
+      const m = line.match(/^#\\s+(.+)/);
+      if (m && m[1].trim().length < 200) return m[1].trim();
+    }
+    return filename.replace(/\\.[^.]+$/, '').trim();
+  }
+
+  function formatBytes(bytes) {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
+    return (bytes / 1048576).toFixed(1) + ' MB';
+  }
+
+  function readFileAsText(file) {
+    if (file.text) return file.text();
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(file);
+    });
+  }
+
+  function renderQueue() {
+    if (queue.length === 0) {
+      fileQueue.style.display = 'none';
+      sendAllBtn.style.display = 'none';
+      submitBtn.textContent = 'Send to Notion';
+      activeFileIndex = -1;
+      return;
+    }
+
+    fileQueue.style.display = 'block';
+    queueCount.textContent = queue.length + (queue.length === 1 ? ' file' : ' files');
+
+    if (queue.length > 1) {
+      sendAllBtn.style.display = 'inline-block';
+      sendAllBtn.textContent = `Send All (${queue.length} files)`;
+      submitBtn.textContent = 'Send Current File';
+    } else {
+      sendAllBtn.style.display = 'none';
+      submitBtn.textContent = 'Send to Notion';
+    }
+
+    fileList.innerHTML = '';
+    queue.forEach((item, idx) => {
+      const el = document.createElement('div');
+      el.className = 'file-item' + (idx === activeFileIndex ? ' active' : '');
+
+      const info = document.createElement('div');
+      info.className = 'file-item-info';
+      info.innerHTML = `<span>📄</span> <span class="file-item-name" title="${item.name}">${item.name}</span> <span class="file-item-size">(${formatBytes(item.size)})</span>`;
+
+      const actions = document.createElement('div');
+      actions.className = 'file-item-actions';
+
+      let statusLabel = 'Ready';
+      if (item.status === 'uploading') statusLabel = 'Sending\u2026';
+      else if (item.status === 'done') statusLabel = '\u2713 Done';
+      else if (item.status === 'error') statusLabel = '\u2717 Error';
+
+      const status = document.createElement('span');
+      status.className = 'file-status ' + item.status;
+      status.textContent = statusLabel;
+      actions.appendChild(status);
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'file-remove';
+      removeBtn.title = 'Remove';
+      removeBtn.textContent = '\u00D7';
+      removeBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        removeFile(idx);
+      });
+      actions.appendChild(removeBtn);
+
+      el.appendChild(info);
+      el.appendChild(actions);
+
+      el.addEventListener('click', () => {
+        selectFile(idx);
+      });
+
+      fileList.appendChild(el);
+    });
+  }
+
+  function selectFile(index) {
+    if (index >= 0 && index < queue.length) {
+      activeFileIndex = index;
+      textarea.value = queue[index].content;
+      titleInput.value = queue[index].title;
+      renderQueue();
+    }
+  }
+
+  function removeFile(index) {
+    queue.splice(index, 1);
+    if (activeFileIndex === index) {
+      if (queue.length > 0) {
+        selectFile(Math.max(0, index - 1));
+      } else {
+        activeFileIndex = -1;
+        textarea.value = '';
+        titleInput.value = '';
+        renderQueue();
+      }
+    } else if (activeFileIndex > index) {
+      activeFileIndex--;
+      renderQueue();
+    } else {
+      renderQueue();
+    }
+  }
+
+  function clearQueue() {
+    queue = [];
+    activeFileIndex = -1;
+    textarea.value = '';
+    titleInput.value = '';
+    renderQueue();
+  }
+
+  clearAllBtn.addEventListener('click', clearQueue);
+
+  clearPageBtn.addEventListener('click', () => {
+    clearQueue();
+    fileInput.value = '';
+    chatUrlInput.value = '';
+    result.style.display = 'none';
+    result.className = '';
+    resultText.textContent = '';
+  });
+
+  async function handleFetchUrl() {
+    const url = chatUrlInput.value.trim();
+    if (!url) {
+      chatUrlInput.focus();
+      return;
+    }
+    fetchUrlBtn.disabled = true;
+    const origText = fetchUrlBtn.textContent;
+    fetchUrlBtn.textContent = 'Fetching\u2026';
+    result.style.display = 'none';
+    result.className = '';
+
+    try {
+      const resp = await fetch('/fetch_url', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+        body: new URLSearchParams({url}).toString(),
+      });
+      const data = await resp.json();
+      if (data.success) {
+        const text = data.markdown || '';
+        const name = data.filename || 'chat-import.md';
+        const newIdx = queue.length;
+        queue.push({
+          name,
+          size: new Blob([text]).size,
+          content: text,
+          title: data.title || extractTitle(text, name),
+          status: 'pending'
+        });
+        renderQueue();
+        selectFile(newIdx);
+        chatUrlInput.value = '';
+      } else {
+        result.style.display = 'block';
+        result.classList.add('error');
+        setResultText(data.error || 'Failed to fetch URL.');
+      }
+    } catch (err) {
+      result.style.display = 'block';
+      result.classList.add('error');
+      setResultText(String(err));
+    } finally {
+      fetchUrlBtn.disabled = false;
+      fetchUrlBtn.textContent = origText;
+    }
+  }
+
+  fetchUrlBtn.addEventListener('click', handleFetchUrl);
+  chatUrlInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleFetchUrl();
+    }
+  });
+
+  titleInput.addEventListener('input', () => {
+    if (activeFileIndex >= 0 && queue[activeFileIndex]) {
+      queue[activeFileIndex].title = titleInput.value;
+    }
+  });
+
+  textarea.addEventListener('input', () => {
+    if (activeFileIndex >= 0 && queue[activeFileIndex]) {
+      queue[activeFileIndex].content = textarea.value;
+    }
+  });
+
+  async function handleFiles(fileListItems) {
+    const files = Array.from(fileListItems);
+    if (!files.length) return;
+
+    const startIndex = queue.length;
+    for (const f of files) {
+      try {
+        const text = await readFileAsText(f);
+        queue.push({
+          name: f.name,
+          size: f.size,
+          content: text,
+          title: extractTitle(text, f.name),
+          status: 'pending'
+        });
+      } catch (err) {
+        console.error('Failed to read file:', f.name, err);
+      }
+    }
+    renderQueue();
+    selectFile(startIndex);
+  }
+
+  dropzone.addEventListener('click', (e) => {
+    if (e.target.tagName !== 'BUTTON') {
+      fileInput.click();
+    }
+  });
+  fileInput.addEventListener('change', () => {
+    if (fileInput.files && fileInput.files.length) {
+      handleFiles(fileInput.files);
+      fileInput.value = '';
+    }
+  });
+
+  ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(name => {
+    window.addEventListener(name, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    }, false);
+  });
+
+  let dragCounter = 0;
+  window.addEventListener('dragenter', (e) => {
+    if (e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes('Files')) {
+      dragCounter++;
+      dropzone.classList.add('dragover');
+    }
+  });
+  window.addEventListener('dragleave', (e) => {
+    dragCounter--;
+    if (dragCounter <= 0) {
+      dragCounter = 0;
+      dropzone.classList.remove('dragover');
+    }
+  });
+  window.addEventListener('drop', (e) => {
+    dragCounter = 0;
+    dropzone.classList.remove('dragover');
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+      handleFiles(e.dataTransfer.files);
+    }
+  });
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    submitBtn.disabled = true;
+    sendAllBtn.disabled = true;
+    const origBtnText = submitBtn.textContent;
+    submitBtn.textContent = 'Sending\u2026';
+    result.style.display = 'none';
+    result.className = '';
+
+    const activeItem = (activeFileIndex >= 0 && queue[activeFileIndex]) ? queue[activeFileIndex] : null;
+    const currentFilename = activeItem ? activeItem.name : '';
+
+    if (activeItem) {
+      activeItem.status = 'uploading';
+      renderQueue();
+    }
+
+    try {
+      const params = new URLSearchParams(new FormData(form));
+      if (currentFilename) {
+        params.set('filename', currentFilename);
+      }
+      const resp = await fetch('/submit', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+        body: params.toString(),
+      });
+      const data = await resp.json();
+      result.style.display = 'block';
+      if (data.success) {
+        result.classList.add('success');
+        setResultText(data.output || 'Done.');
+        if (activeItem) {
+          activeItem.status = 'done';
+          renderQueue();
+        }
+      } else {
+        result.classList.add('error');
+        setResultText(data.error || 'Unknown error.');
+        if (activeItem) {
+          activeItem.status = 'error';
+          renderQueue();
+        }
+      }
+    } catch (err) {
+      result.style.display = 'block';
+      result.classList.add('error');
+      setResultText(String(err));
+      if (activeItem) {
+        activeItem.status = 'error';
+        renderQueue();
+      }
+    }
+    submitBtn.disabled = false;
+    sendAllBtn.disabled = false;
+    submitBtn.textContent = origBtnText;
+  });
+
+  sendAllBtn.addEventListener('click', async () => {
+    if (!targetInput.reportValidity()) return;
+    sendAllBtn.disabled = true;
+    submitBtn.disabled = true;
+    result.style.display = 'block';
+    result.className = '';
+    setResultText(`Starting batch send (0/${queue.length})...\n`);
+
+    const target = targetInput.value.trim();
+    const parentType = parentTypeSelect.value;
+    let successCount = 0;
+    let failCount = 0;
+    let log = [];
+
+    for (let i = 0; i < queue.length; i++) {
+      const item = queue[i];
+      item.status = 'uploading';
+      renderQueue();
+      setResultText(`[${i + 1}/${queue.length}] Sending ${item.name}...\n\n` + log.join('\\n'));
+
+      try {
+        const resp = await fetch('/submit', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+          body: new URLSearchParams({
+            target: target,
+            parent_type: parentType,
+            markdown: item.content,
+            title: item.title,
+            filename: item.name
+          }).toString()
+        });
+        const data = await resp.json();
+        if (data.success) {
+          item.status = 'done';
+          successCount++;
+          const urls = (data.output || '').match(URL_RE);
+          log.push(`\u2713 ${item.name}: ${urls ? urls[urls.length - 1] : 'Done'}`);
+        } else {
+          item.status = 'error';
+          failCount++;
+          log.push(`\u2717 ${item.name}: Error - ${data.error || 'Unknown error'}`);
+        }
+      } catch (err) {
+        item.status = 'error';
+        failCount++;
+        log.push(`\u2717 ${item.name}: ${err}`);
+      }
+      renderQueue();
+    }
+
+    result.className = (failCount === 0) ? 'success' : 'error';
+    setResultText(`Completed: ${successCount} succeeded, ${failCount} failed.\n\n` + log.join('\\n'));
+    sendAllBtn.disabled = false;
+    submitBtn.disabled = false;
+  });
+</script>
+</body>
+</html>"""
+
+
+def _render_html():
+    default_target = os.environ.get("NOTION_PARENT_PAGE_ID", "")
+    default_type = "database" if default_target else "page"
+    sel_page = "selected" if default_type == "page" else ""
+    sel_db = "selected" if default_type == "database" else ""
+    return (_HTML
+        .replace("__DEFAULT_TARGET__", html.escape(default_target, quote=True))
+        .replace("__SELECTED_PAGE__", sel_page)
+        .replace("__SELECTED_DB__", sel_db))
+
+
+def _process_markdown_web(target, parent_type, markdown_content, filename=None, title=None):
+    """Run gpt-md-fix-equations + md2notionpage for the web handler. Returns (output, error)."""
+    tmpfile1 = tmpfile2 = None
+    try:
+        fd, tmpfile1 = tempfile.mkstemp(suffix=".md")
+        os.close(fd)
+        with open(tmpfile1, "w", encoding="utf-8") as f:
+            f.write(markdown_content)
+
+        fd, tmpfile2 = tempfile.mkstemp(suffix=".md")
+        os.close(fd)
+
+        r = subprocess.run(
+            ["gpt-md-fix-equations", tmpfile1, "-o", tmpfile2],
+            check=True, capture_output=True, text=True,
+        )
+        out = [r.stdout.strip()] if r.stdout.strip() else []
+
+        if parent_type == "database":
+            target = normalize_notion_target(target or os.environ.get("NOTION_PARENT_PAGE_ID", ""))
+            title = title or get_markdown_title(tmpfile2)
+            if title == "Unknown (md2notionquick import)" and filename:
+                fallback = os.path.splitext(filename)[0].strip()
+                if fallback:
+                    title = fallback
+            cmd = [
+                "md2notionpage",
+                "--parent_type", "database",
+                "--title_property_name", get_title_property_name(target),
+                "--title", title,
+                tmpfile2,
+            ]
+        else:
+            cmd = ["md2notionpage", "--parent_type", "page", tmpfile2]
+
+        if target:
+            cmd.append(normalize_notion_target(target))
+
+        out.append("+ " + " ".join(cmd))
+        r = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        if r.stdout.strip():
+            out.append(r.stdout.strip())
+        if r.stderr.strip():
+            out.append(r.stderr.strip())
+
+        return "\n".join(out) or "Done.", None
+
+    except subprocess.CalledProcessError as e:
+        cmd_str = " ".join(e.cmd)
+        detail = (e.stderr or e.stdout or "").strip()
+        return None, f"Command failed: {cmd_str}\n{detail}" if detail else f"Command failed: {cmd_str}"
+    except Exception as e:
+        return None, str(e)
+    finally:
+        for f in [tmpfile1, tmpfile2]:
+            if f and os.path.exists(f):
+                os.remove(f)
+
+
+def run_webserver(port, password=None):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    sessions: set = set()
+    sessions_lock = threading.Lock()
+    fail_log: dict = {}   # ip -> [monotonic timestamps of recent failures]
+    fail_lock = threading.Lock()
+    FAIL_WINDOW = 300     # seconds to remember failures
+    MAX_DELAY   = 32      # seconds
+
+    def _fail_count(ip):
+        now = time.monotonic()
+        with fail_lock:
+            times = [t for t in fail_log.get(ip, []) if now - t < FAIL_WINDOW]
+            fail_log[ip] = times
+            return len(times)
+
+    def _record_fail(ip):
+        now = time.monotonic()
+        with fail_lock:
+            times = [t for t in fail_log.get(ip, []) if now - t < FAIL_WINDOW]
+            times.append(now)
+            fail_log[ip] = times
+            return len(times)
+
+    def _clear_fails(ip):
+        with fail_lock:
+            fail_log.pop(ip, None)
+
+    def _delay(n):
+        # 0-2 failures: no delay; 3→2s, 4→4s, 5→8s, 6→16s, 7+→32s
+        return min(2 ** (n - 2), MAX_DELAY) if n >= 3 else 0
+
+    def _has_session(headers):
+        if not password:
+            return True
+        for part in headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k.strip() == "session":
+                with sessions_lock:
+                    return v.strip() in sessions
+        return False
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/":
+                if not _has_session(self.headers):
+                    self._redirect("/login")
+                    return
+                self._html(_render_html())
+            elif self.path == "/login":
+                self._html(_login_html())
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            if self.path == "/login":
+                self._handle_login()
+            elif self.path == "/submit":
+                if not _has_session(self.headers):
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                self._handle_submit()
+            elif self.path == "/fetch_url":
+                if not _has_session(self.headers):
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                self._handle_fetch_url()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def _handle_login(self):
+            ip = self.client_address[0]
+            n = _fail_count(ip)
+            d = _delay(n)
+            if d:
+                time.sleep(d)
+
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+            attempt = urllib.parse.parse_qs(raw).get("pwd", [""])[0]
+
+            if password and hmac.compare_digest(attempt, password):
+                _clear_fails(ip)
+                token = secrets.token_hex(32)
+                with sessions_lock:
+                    sessions.add(token)
+                self.send_response(302)
+                self.send_header("Set-Cookie",
+                    f"session={token}; HttpOnly; SameSite=Strict; Path=/")
+                self.send_header("Location", "/")
+                self.end_headers()
+            else:
+                n2 = _record_fail(ip)
+                msg = "Incorrect password."
+                nd = _delay(n2)
+                if nd:
+                    msg += f" Next attempt delayed by {nd}s."
+                print(f"[web] failed login from {ip} (failure #{n2})")
+                self._html(_login_html(error=msg))
+
+        def _handle_submit(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+            data = urllib.parse.parse_qs(raw)
+            target = data.get("target", [""])[0].strip()
+            parent_type = data.get("parent_type", ["page"])[0].strip()
+            if parent_type not in ("page", "database"):
+                parent_type = "page"
+            markdown = data.get("markdown", [""])[0]
+            filename = data.get("filename", [""])[0].strip() or None
+            title = data.get("title", [""])[0].strip() or None
+
+            print(f"[web] submit target={target!r} parent_type={parent_type!r}" + (f" filename={filename!r}" if filename else ""))
+            out, err = _process_markdown_web(target, parent_type, markdown, filename=filename, title=title)
+            resp = json.dumps({"success": err is None, "output": out, "error": err}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def _handle_fetch_url(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+            data = urllib.parse.parse_qs(raw)
+            url = data.get("url", [""])[0].strip()
+            print(f"[web] fetch_url url={url!r}")
+            try:
+                md_text = fetch_markdown_from_url(url)
+                title = extract_markdown_title_from_text(md_text)
+                slug = re.sub(r"[^\w\s-]", "", title.lower()).strip()
+                slug = re.sub(r"[\s_]+", "-", slug).strip("-")[:80] or "chat-import"
+                payload = {
+                    "success": True,
+                    "markdown": md_text,
+                    "title": "" if title == "Unknown (md2notionquick import)" else title,
+                    "filename": f"{slug}.md",
+                }
+            except Exception as err:
+                payload = {"success": False, "error": str(err)}
+            resp = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def _html(self, html):
+            body = html.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _redirect(self, location):
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.end_headers()
+
+        def log_message(self, fmt, *args):
+            print(f"[web] {self.address_string()} {fmt % args}")
+
+    print(f"Serving on http://localhost:{port}  (Ctrl-C to stop)")
+    if password:
+        print("[web] Password protection enabled")
+    HTTPServer(("", port), Handler).serve_forever()
+
+
+def print_usage():
+    print("Usage: md2notionquick [target-block] <markdown-path|chat-share-url...>")
+    print("       md2notionquick [target-block] [--url <chat-share-url>] [--clipboard|-]")
+    print("       md2notionquick <markdown-file|chat-share-url...>  (drag & drop md files or paste chat URL)")
+    print()
+    print("  target-block  : Notion block ID (or identifier) to write into. If providing a (page or block) URL, make sure you put into quotes.")
+    print(
+        "  --defaultdb   : Lets md2notionpage read the environment variable "
+        "($NOTION_PARENT_PAGE_ID), assumes it is a database. "
+        'New page\'s title is automatically extracted. If auto-title fails, filename or "Unknown (md2notionquick import)" is used instead.'
+    )
+    print()
+    print("  markdown-path : Path(s) to markdown file(s). Supports dragging and dropping multiple files.")
+    print("                  If omitted, markdown is read from stdin.")
+    print("  chat-share-url: Public ChatGPT, Gemini, Perplexity, or Claude share URL (fetched via chatlink2md).")
+    print("  --url <url>   : Explicitly import the given URL via chatlink2md.")
+    print("  --include-thinking / --include-tools / --cdp <endpoint> : Forwarded to chatlink2md when importing URLs.")
+    print("  --clipboard   : Read markdown from clipboard into a temporary file")
+    print("  --webserve <port> [--webpwd <password>] : Start a local web UI on the given port (supports drag & drop + URL import)")
+    print()
+    print("Automatically applies gpt-md-fix-equations to clipboard/input/stdin/URL content")
+
+
+def process_single_markdown(target_block, md_input, chatlink_opts=None):
+    """Process a single markdown input (file, URL, clipboard, or stdin) and upload to Notion."""
+    md_path = None
+    tmpfile = None
+    original_input_file = None  # set only when a real file path is given
+
+    try:
+        url_to_fetch = None
+        if isinstance(md_input, str) and md_input.startswith("url:"):
+            url_to_fetch = md_input[4:]
+        elif isinstance(md_input, str) and is_chat_share_url(md_input):
+            url_to_fetch = md_input
+
+        if url_to_fetch is not None:
+            fd, tmpfile = tempfile.mkstemp(suffix=".md")
+            os.close(fd)
+
+            print(f"Fetching markdown from URL via chatlink2md: {url_to_fetch}")
+            md_content = fetch_markdown_from_url(url_to_fetch, extra_args=chatlink_opts)
+            with open(tmpfile, "w", encoding="utf-8") as f:
+                f.write(md_content)
+
+            md_path = tmpfile
+            print(f"Applying gpt-md-fix-equations to downloaded markdown (temp: {md_path})")
+            run(["gpt-md-fix-equations", md_path])
+
+        elif md_input == "--clipboard":
+            clip_cmd = get_clipboard_command()
+            if clip_cmd is None:
+                print("Error: no clipboard command found (pbpaste/xclip/xsel).")
+                sys.exit(1)
+
+            # Create a temp file to hold clipboard contents
+            fd, tmpfile = tempfile.mkstemp(suffix=".md")
+            os.close(fd)
+
+            print("Applying gpt-md-fix-equations first to clipboard")
+            run(["gpt-md-fix-equations", "--clipboard"])
+
+            # Write clipboard content into the temp file
+            with open(tmpfile, "w", encoding="utf-8") as f:
+                result = subprocess.run(clip_cmd, check=True, stdout=f)
+
+            md_path = tmpfile
+
+        elif md_input == "-":
+            # Create a temp file to hold stdin contents
+            fd, tmpfile = tempfile.mkstemp(suffix=".md")
+            os.close(fd)
+
+            print("Reading markdown from stdin...")
+            with open(tmpfile, "w", encoding="utf-8") as f:
+                f.write(sys.stdin.read())
+
+            md_path = tmpfile
+            print(f"Applying gpt-md-fix-equations to stdin (temp: {md_path})")
+            run(["gpt-md-fix-equations", md_path])
+
+        else:
+            if not os.path.exists(md_input):
+                print(f"Error: file not found: {md_input}")
+                return False
+
+            fd, tmpfile = tempfile.mkstemp(suffix=".md")
+            os.close(fd)
+            original_input_file = md_input
+            print(f"Applying gpt-md-fix-equations to {md_input} -> {tmpfile}")
+            run(["gpt-md-fix-equations", md_input, "-o", tmpfile])
+            md_path = tmpfile
+
+        # Call md2notionpage with the appropriate flags
+        if target_block == "--defaultdb":
+            # Parent in NOTION_PARENT_PAGE_ID is a database; look up its title property name
+            title = get_markdown_title(md_path)
+            if title == "Unknown (md2notionquick import)" and original_input_file:
+                fallback = os.path.splitext(os.path.basename(original_input_file))[0].strip()
+                if fallback:
+                    title = fallback
+            cmd = [
+                "md2notionpage",
+                "--parent_type", "database",
+                "--title_property_name", get_title_property_name(
+                    normalize_notion_target(os.environ.get("NOTION_PARENT_PAGE_ID", ""))),
+                "--title", title,
+                md_path,
+            ]
+        else:
+            # Parent is a page or block
+            cmd = [
+                "md2notionpage",
+                "--parent_type", "page",
+                md_path,
+                normalize_notion_target(target_block),
+            ]
+
+        print("+", " ".join(cmd))   # mirror bash's `set -v` command echo
+        run(cmd)
+
+        # If a real file was passed, prompt before removing only the original input
+        if original_input_file is not None:
+            prompt_remove(original_input_file)
+
+        return True
+
+    finally:
+        # Clean up the temp file when --clipboard, URL, or stdin was used
+        if tmpfile and os.path.exists(tmpfile):
+            os.remove(tmpfile)
+
+
+def main():
+    if "--webserve" in sys.argv:
+        idx = sys.argv.index("--webserve")
+        if idx + 1 >= len(sys.argv):
+            print("Error: --webserve requires a port number")
+            sys.exit(1)
+        try:
+            port = int(sys.argv[idx + 1])
+        except ValueError:
+            print("Error: --webserve port must be an integer")
+            sys.exit(1)
+        pwd = None
+        if "--webpwd" in sys.argv:
+            pidx = sys.argv.index("--webpwd")
+            if pidx + 1 >= len(sys.argv):
+                print("Error: --webpwd requires a password argument")
+                sys.exit(1)
+            pwd = sys.argv[pidx + 1]
+        run_webserver(port, password=pwd)
+        return
+
+    # Extract optional chatlink2md forwarding flags while preserving positional order
+    chatlink_opts = []
+    positional = []
+    raw_args = sys.argv[1:]
+    i = 0
+    while i < len(raw_args):
+        arg = raw_args[i]
+        if arg in ("--include-thinking", "--include-tools"):
+            chatlink_opts.append(arg)
+        elif arg == "--cdp":
+            if i + 1 >= len(raw_args):
+                print("Error: --cdp requires an endpoint argument")
+                sys.exit(1)
+            chatlink_opts.extend([arg, raw_args[i + 1]])
+            i += 1
+        elif arg == "--url":
+            if i + 1 >= len(raw_args):
+                print("Error: --url requires a URL argument")
+                sys.exit(1)
+            positional.append("url:" + raw_args[i + 1])
+            i += 1
+        else:
+            positional.append(arg)
+        i += 1
+
+    if not positional:
+        print_usage()
+        sys.exit(1)
+
+    first_arg = positional[0]
+
+    # Check if the first argument is a file or a chat share URL (used directly without target)
+    if first_arg != "--defaultdb" and (
+        os.path.isfile(first_arg)
+        or first_arg.lower().endswith(('.md', '.markdown'))
+        or first_arg.startswith("url:")
+        or is_chat_share_url(first_arg)
+    ):
+        target_block = "--defaultdb"
+        files = positional
+    elif first_arg == "--defaultdb":
+        target_block = "--defaultdb"
+        files = positional[1:] if len(positional) > 1 else ["-"]
+    else:
+        target_block = first_arg
+        files = positional[1:] if len(positional) > 1 else ["-"]
+
+    for i, md_input in enumerate(files):
+        if len(files) > 1:
+            display_input = md_input[4:] if md_input.startswith("url:") else md_input
+            print(f"\n[{i+1}/{len(files)}] Processing: {display_input}")
+        process_single_markdown(target_block, md_input, chatlink_opts=chatlink_opts)
+
+
+if __name__ == "__main__":
+    main()

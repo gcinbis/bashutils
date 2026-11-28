@@ -1,0 +1,1729 @@
+#!/usr/bin/env python3
+"""Download a publicly shared AI chat thread (ChatGPT, Gemini, Perplexity, Claude) as Markdown."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import gzip
+import hashlib
+import html as html_lib
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any
+
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+# Turbo-stream sentinel indices (see turbo-stream utils.js)
+TURBO_SPECIAL: dict[int, Any] = {
+    -1: None,  # HOLE
+    -2: float("nan"),  # NAN
+    -3: float("-inf"),  # NEGATIVE_INFINITY
+    -4: -0.0,  # NEGATIVE_ZERO
+    -5: None,  # NULL
+    -6: float("inf"),  # POSITIVE_INFINITY
+    -7: None,  # UNDEFINED
+}
+
+ENQUEUE_RE = re.compile(
+    r"streamController\.enqueue\((.*?)\)\s*;?\s*</script>", re.DOTALL
+)
+NEXT_DATA_RE = re.compile(
+    r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', re.DOTALL
+)
+TITLE_TAG_RE = re.compile(r"<title>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+WIZ_DATA_RE = re.compile(
+    r"window\.WIZ_global_data\s*=\s*(\{.*?\});", re.DOTALL
+)
+
+
+class ShareFetchError(RuntimeError):
+    """Raised when a shared conversation cannot be fetched or parsed."""
+
+
+@dataclass
+class Turn:
+    role: str
+    heading: str
+    body: str
+
+
+@dataclass
+class Conversation:
+    provider: str
+    title: str
+    source_url: str
+    share_id: str
+    turns: list[Turn] = field(default_factory=list)
+    model: str | None = None
+    created: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# HTTP & Cloudflare / Redirect Helpers
+# ---------------------------------------------------------------------------
+
+
+def _decompress_body(raw_bytes: bytes, encoding: str | None) -> str:
+    enc = (encoding or "").lower()
+    if "gzip" in enc:
+        raw_bytes = gzip.decompress(raw_bytes)
+    elif "deflate" in enc:
+        raw_bytes = zlib.decompress(raw_bytes)
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def looks_like_cf_challenge(body: str) -> bool:
+    head = body[:16384]
+    title_match = TITLE_TAG_RE.search(head)
+    title = title_match.group(1).strip().lower() if title_match else ""
+    return (
+        "just a moment" in title
+        or "cf-challenge" in head
+        or "window._cf_chl_opt" in head
+        or "challenges.cloudflare.com/turnstile" in head
+    )
+
+
+def _curl_request(
+    url: str,
+    accept: str,
+    timeout: int,
+    method: str = "GET",
+    data: bytes | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    cmd = [
+        "curl",
+        "-sSL",
+        "--compressed",
+        "--max-time",
+        str(timeout),
+        "-X",
+        method,
+        "-A",
+        USER_AGENT,
+        "-H",
+        f"Accept: {accept}",
+        "-H",
+        "Accept-Language: en-US,en;q=0.9",
+        "-w",
+        "\n__CURL_STATUS__:%{http_code}\n__CURL_URL__:%{url_effective}",
+    ]
+    for k, v in (extra_headers or {}).items():
+        cmd.extend(["-H", f"{k}: {v}"])
+    if data is not None:
+        cmd.extend(["--data-binary", "@-"])
+    cmd.append(url)
+
+    proc = subprocess.run(
+        cmd,
+        input=data,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise ShareFetchError(f"curl failed for {url}: {err_msg or proc.returncode}")
+
+    out = proc.stdout.decode("utf-8", errors="replace")
+    marker = "\n__CURL_STATUS__:"
+    idx = out.rfind(marker)
+    if idx == -1:
+        return 200, url, out
+    body = out[:idx]
+    meta = out[idx + len(marker) :]
+    lines = meta.splitlines()
+    status = int(lines[0]) if lines and lines[0].isdigit() else 200
+    final_url = url
+    for line in lines[1:]:
+        if line.startswith("__CURL_URL__:"):
+            final_url = line[len("__CURL_URL__:") :]
+    return status, final_url, body
+
+
+def fetch_http(
+    url: str,
+    accept: str = "*/*",
+    timeout: int = 30,
+    method: str = "GET",
+    data: bytes | None = None,
+    extra_headers: dict[str, str] | None = None,
+    allow_http_error_body: bool = False,
+) -> tuple[int, str, str]:
+    """Perform HTTP request via urllib, with curl fallback on TLS/403/429 blocks."""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": accept,
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = _decompress_body(resp.read(), resp.headers.get("Content-Encoding"))
+            final_url = resp.geturl()
+            if looks_like_cf_challenge(body):
+                raise ShareFetchError(
+                    "Blocked by Cloudflare challenge/CAPTCHA when fetching the page."
+                )
+            return resp.status, final_url, body
+    except urllib.error.HTTPError as err:
+        err_body = _decompress_body(err.read(), err.headers.get("Content-Encoding"))
+        if err.code in (403, 429) and shutil.which("curl"):
+            status, final_url, curl_body = _curl_request(
+                url, accept, timeout, method=method, data=data, extra_headers=extra_headers
+            )
+            if looks_like_cf_challenge(curl_body):
+                raise ShareFetchError(
+                    "Blocked by Cloudflare challenge/CAPTCHA when fetching the page."
+                )
+            if status >= 400 and not allow_http_error_body:
+                raise ShareFetchError(f"HTTP {status} while fetching {url}")
+            return status, final_url, curl_body
+        if looks_like_cf_challenge(err_body):
+            raise ShareFetchError(
+                "Blocked by Cloudflare challenge/CAPTCHA when fetching the page."
+            )
+        if allow_http_error_body:
+            return err.code, err.geturl(), err_body
+        raise ShareFetchError(f"HTTP {err.code} while fetching {url}") from err
+    except urllib.error.URLError as err:
+        raise ShareFetchError(f"Network error while fetching {url}: {err.reason}") from err
+
+
+def resolve_redirect(url: str, timeout: int = 30) -> str:
+    """Resolve short links (e.g. g.co/gemini/share/..., pplx.ai/...) to their target URL."""
+    try:
+        _, final_url, _ = fetch_http(url, timeout=timeout, allow_http_error_body=True)
+        return final_url
+    except ShareFetchError:
+        if shutil.which("curl"):
+            _, final_url, _ = _curl_request(url, "*/*", timeout)
+            return final_url
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Minimal Stdlib Chrome DevTools Protocol (CDP) Client
+# ---------------------------------------------------------------------------
+
+
+def _ws_connect(ws_url: str, timeout: int) -> socket.socket:
+    parsed = urllib.parse.urlparse(ws_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    sock = socket.create_connection((host, port), timeout=timeout)
+    key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+    handshake = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    )
+    sock.sendall(handshake.encode("ascii"))
+
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            sock.close()
+            raise ShareFetchError("CDP WebSocket handshake closed unexpectedly.")
+        buf += chunk
+    status_line = buf.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+    if "101" not in status_line:
+        sock.close()
+        raise ShareFetchError(f"CDP WebSocket handshake failed: {status_line}")
+    return sock
+
+
+def _ws_send_text(sock: socket.socket, payload: str) -> None:
+    data = payload.encode("utf-8")
+    mask = secrets.token_bytes(4)
+    header = bytearray([0x81])
+    length = len(data)
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    header.extend(mask)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    sock.sendall(bytes(header) + masked)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ShareFetchError("CDP WebSocket connection closed unexpectedly.")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_recv_text(sock: socket.socket) -> str:
+    fragments: list[bytes] = []
+    while True:
+        b1, b2 = _recv_exact(sock, 2)
+        fin = (b1 & 0x80) != 0
+        opcode = b1 & 0x0F
+        masked = (b2 & 0x80) != 0
+        length = b2 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", _recv_exact(sock, 2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", _recv_exact(sock, 8))[0]
+        mask = _recv_exact(sock, 4) if masked else b""
+        payload = _recv_exact(sock, length)
+        if masked:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+        if opcode == 0x8:  # close
+            raise ShareFetchError("CDP WebSocket closed by browser.")
+        if opcode == 0x9:  # ping
+            continue
+        if opcode in (0x1, 0x0):  # text / continuation
+            fragments.append(payload)
+            if fin:
+                return b"".join(fragments).decode("utf-8", errors="replace")
+
+
+def cdp_eval_on_url(cdp_endpoint: str, target_url: str, js_expr: str, timeout: int) -> Any:
+    """Connect to an existing Chrome CDP endpoint, find or open target_url, and evaluate JS."""
+    base = cdp_endpoint.rstrip("/")
+    if not re.match(r"^https?://", base, re.IGNORECASE):
+        base = f"http://{base}"
+
+    try:
+        with urllib.request.urlopen(f"{base}/json/list", timeout=timeout) as r:
+            targets = json.loads(r.read().decode("utf-8"))
+    except Exception as err:
+        raise ShareFetchError(f"Could not connect to Chrome CDP at {base}: {err}") from err
+
+    page_target = None
+    norm_target = target_url.rstrip("/")
+    for t in targets:
+        if t.get("type") == "page" and (t.get("url") or "").rstrip("/").startswith(norm_target):
+            page_target = t
+            break
+
+    if page_target is None:
+        # Open a new tab to target_url via CDP /json/new
+        new_url = f"{base}/json/new?{urllib.parse.quote(target_url, safe='')}"
+        req = urllib.request.Request(new_url, method="PUT")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                page_target = json.loads(r.read().decode("utf-8"))
+        except Exception as err:
+            raise ShareFetchError(
+                f"Failed to open {target_url} via Chrome CDP at {base}: {err}"
+            ) from err
+
+    ws_url = page_target.get("webSocketDebuggerUrl")
+    if not ws_url:
+        raise ShareFetchError("Chrome CDP target did not provide a webSocketDebuggerUrl.")
+
+    sock = _ws_connect(ws_url, timeout=timeout)
+    try:
+        req_id = 1
+        _ws_send_text(
+            sock,
+            json.dumps(
+                {
+                    "id": req_id,
+                    "method": "Runtime.evaluate",
+                    "params": {
+                        "expression": js_expr,
+                        "awaitPromise": True,
+                        "returnByValue": True,
+                    },
+                }
+            ),
+        )
+        while True:
+            msg = json.loads(_ws_recv_text(sock))
+            if msg.get("id") == req_id:
+                if "error" in msg:
+                    raise ShareFetchError(f"CDP Runtime.evaluate error: {msg['error']}")
+                res = msg.get("result", {})
+                if "exceptionDetails" in res:
+                    raise ShareFetchError(f"CDP JS exception: {res['exceptionDetails']}")
+                return res.get("result", {}).get("value")
+    finally:
+        sock.close()
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Stdlib HTML -> Markdown Converter
+# ---------------------------------------------------------------------------
+
+
+class _MarkdownHTMLParser(HTMLParser):
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "button", "nav", "header", "footer"}
+    BLOCK_TAGS = {"p", "div", "section", "article", "main", "blockquote", "pre", "table", "tr"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.out: list[str] = []
+        self.skip_depth = 0
+        self.in_pre = False
+        self.pre_lang = ""
+        self.pre_buf: list[str] = []
+        self.link_stack: list[tuple[str, int]] = []
+        self.list_stack: list[tuple[str, int]] = []
+        self.in_blockquote = False
+        self.in_heading = 0
+
+    def _ensure_blank_line(self) -> None:
+        joined = "".join(self.out)
+        if not joined or joined.endswith("\n\n"):
+            return
+        if joined.endswith("\n"):
+            self.out.append("\n")
+        else:
+            self.out.append("\n\n")
+
+    def _ensure_newline(self) -> None:
+        joined = "".join(self.out)
+        if joined and not joined.endswith("\n"):
+            self.out.append("\n")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if tag in self.SKIP_TAGS:
+            self.skip_depth += 1
+            return
+        if self.skip_depth > 0:
+            return
+
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._ensure_blank_line()
+            level = int(tag[1])
+            self.in_heading = level
+            self.out.append("#" * level + " ")
+        elif tag == "p":
+            self._ensure_blank_line()
+        elif tag == "br":
+            self.out.append("\n")
+        elif tag == "hr":
+            self._ensure_blank_line()
+            self.out.append("---\n\n")
+        elif tag == "pre":
+            self._ensure_blank_line()
+            self.in_pre = True
+            self.pre_lang = ""
+            self.pre_buf = []
+        elif tag == "code":
+            if self.in_pre:
+                cls = attr_map.get("class", "")
+                m = re.search(r"(?:language-|lang-)([A-Za-z0-9_+-]+)", cls)
+                if m:
+                    self.pre_lang = m.group(1)
+            else:
+                self.out.append("`")
+        elif tag in ("strong", "b"):
+            self.out.append("**")
+        elif tag in ("em", "i"):
+            self.out.append("*")
+        elif tag == "a":
+            href = attr_map.get("href", "")
+            self.link_stack.append((href, len(self.out)))
+            self.out.append("[")
+        elif tag in ("ul", "ol"):
+            if not self.list_stack:
+                self._ensure_blank_line()
+            else:
+                self._ensure_newline()
+            self.list_stack.append((tag, 0))
+        elif tag == "li":
+            self._ensure_newline()
+            indent = "  " * max(0, len(self.list_stack) - 1)
+            if self.list_stack:
+                kind, count = self.list_stack[-1]
+                count += 1
+                self.list_stack[-1] = (kind, count)
+                bullet = f"{count}. " if kind == "ol" else "- "
+            else:
+                bullet = "- "
+            self.out.append(indent + bullet)
+        elif tag == "blockquote":
+            self._ensure_blank_line()
+            self.in_blockquote = True
+            self.out.append("> ")
+        elif tag == "tr":
+            self._ensure_newline()
+            self.out.append("| ")
+        elif tag in ("td", "th"):
+            pass
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS:
+            self.skip_depth = max(0, self.skip_depth - 1)
+            return
+        if self.skip_depth > 0:
+            return
+
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self.in_heading = 0
+            self._ensure_blank_line()
+        elif tag == "p":
+            self._ensure_blank_line()
+        elif tag == "pre":
+            code = "".join(self.pre_buf).strip("\n")
+            self.out.append(fenced_code_block(code, self.pre_lang))
+            self.out.append("\n\n")
+            self.in_pre = False
+            self.pre_lang = ""
+            self.pre_buf = []
+        elif tag == "code":
+            if not self.in_pre:
+                self.out.append("`")
+        elif tag in ("strong", "b"):
+            self.out.append("**")
+        elif tag in ("em", "i"):
+            self.out.append("*")
+        elif tag == "a":
+            href, _ = self.link_stack.pop() if self.link_stack else ("", 0)
+            if href and not href.startswith(("javascript:", "pplx://")):
+                self.out.append(f"]({href})")
+            else:
+                self.out.append("]")
+                # Strip opening '[' if there's no usable href
+                for idx in range(len(self.out) - 2, -1, -1):
+                    if self.out[idx] == "[":
+                        self.out[idx] = ""
+                        self.out[-1] = ""
+                        break
+        elif tag in ("ul", "ol"):
+            if self.list_stack:
+                self.list_stack.pop()
+            if not self.list_stack:
+                self._ensure_blank_line()
+        elif tag == "li":
+            self._ensure_newline()
+        elif tag == "blockquote":
+            self.in_blockquote = False
+            self._ensure_blank_line()
+        elif tag in ("td", "th"):
+            self.out.append(" | ")
+        elif tag == "tr":
+            self._ensure_newline()
+        elif tag in ("div", "section", "article"):
+            self._ensure_newline()
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth > 0:
+            return
+        if self.in_pre:
+            self.pre_buf.append(data)
+            return
+        text = re.sub(r"[ \t\r\n]+", " ", data)
+        if not text.strip() and (not self.out or self.out[-1].endswith(("\n", " "))):
+            return
+        if self.in_blockquote and "\n" in text:
+            text = text.replace("\n", "\n> ")
+        self.out.append(text)
+
+    def get_markdown(self) -> str:
+        raw = "".join(self.out)
+        raw = re.sub(r"\n{3,}", "\n\n", raw)
+        return raw.strip()
+
+
+def html_to_markdown(fragment: str) -> str:
+    parser = _MarkdownHTMLParser()
+    parser.feed(fragment)
+    parser.close()
+    return parser.get_markdown()
+
+
+# ---------------------------------------------------------------------------
+# Provider Detection & Shared Markdown Utilities
+# ---------------------------------------------------------------------------
+
+
+def detect_provider(raw_url: str) -> tuple[str, str]:
+    """Return (provider_id, normalized_url_with_scheme)."""
+    url = raw_url.strip()
+    if not url:
+        raise ShareFetchError("Empty URL provided.")
+    if not re.match(r"^https?://", url, re.IGNORECASE):
+        url = "https://" + url
+
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.netloc.lower()
+    path = parsed.path
+
+    if host in {"chatgpt.com", "www.chatgpt.com", "chat.openai.com", "share.chatgpt.com"}:
+        if "/share/" not in path:
+            raise ShareFetchError(f"Expected a ChatGPT share link (/share/...): {raw_url}")
+        return "chatgpt", url
+
+    if host in {"gemini.google.com", "bard.google.com"} or (
+        host == "g.co" and "/gemini/share/" in path
+    ):
+        if "/share/" not in path:
+            raise ShareFetchError(f"Expected a Gemini share link (/share/...): {raw_url}")
+        return "gemini", url
+
+    if host in {"perplexity.ai", "www.perplexity.ai", "pplx.ai"}:
+        if host != "pplx.ai" and "/search/" not in path and "/p/" not in path:
+            raise ShareFetchError(
+                f"Expected a Perplexity thread link (/search/... or pplx.ai/...): {raw_url}"
+            )
+        return "perplexity", url
+
+    if host in {"claude.ai", "www.claude.ai"}:
+        if "/share/" not in path:
+            raise ShareFetchError(f"Expected a Claude share link (/share/...): {raw_url}")
+        return "claude", url
+
+    raise ShareFetchError(
+        f"Unsupported host '{parsed.netloc}'. Supported: ChatGPT, Gemini, Perplexity, Claude."
+    )
+
+
+def fenced_code_block(code: str, lang: str = "") -> str:
+    """Wrap code in a Markdown fence long enough not to collide with inner fences."""
+    max_ticks = 2
+    for match in re.finditer(r"`+", code):
+        max_ticks = max(max_ticks, len(match.group(0)))
+    fence = "`" * (max_ticks + 1)
+    return f"{fence}{lang}\n{code.rstrip()}\n{fence}"
+
+
+def _format_timestamp(ts: Any) -> str | None:
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        if math.isnan(ts) or math.isinf(ts):
+            return None
+        try:
+            dt = datetime.fromtimestamp(float(ts), tz=timezone.utc)
+            return dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(ts, str) and ts.strip():
+        raw = ts.strip().replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+            return dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+        except ValueError:
+            return ts.strip()
+    return None
+
+
+def render_conversation_markdown(conv: Conversation) -> str:
+    """Render a normalized Conversation into clean Markdown."""
+    if not conv.turns:
+        raise ShareFetchError("No visible conversation messages found.")
+
+    title = conv.title.strip() or f"{conv.provider.capitalize()} Conversation"
+    lines: list[str] = [f"# {title}", ""]
+    lines.append(f"- **Source:** {conv.source_url}")
+    if conv.model:
+        lines.append(f"- **Model:** `{conv.model}`")
+    if conv.created:
+        lines.append(f"- **Created:** {conv.created}")
+    lines.extend(["", "---", ""])
+
+    rendered_turns = [f"{t.heading}\n\n{t.body.strip()}" for t in conv.turns if t.body.strip()]
+    if not rendered_turns:
+        raise ShareFetchError("No non-empty conversation messages found.")
+
+    lines.append("\n\n---\n\n".join(rendered_turns))
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# ChatGPT Extractor
+# ---------------------------------------------------------------------------
+
+
+def decode_turbo_stream(stream_text: str) -> Any:
+    """Decode a React Router v7 / turbo-stream payload into Python objects."""
+    # Split strictly on "\n"; .splitlines() breaks on U+2028/U+2029 inside strings.
+    lines = [line for line in stream_text.split("\n") if line]
+    if not lines:
+        raise ShareFetchError("Empty turbo-stream payload.")
+
+    arr = json.loads(lines[0])
+    if not isinstance(arr, list) or not arr:
+        raise ShareFetchError("Unexpected turbo-stream root structure.")
+
+    memo: dict[int, Any] = {}
+
+    def _resolve_key(key: str) -> Any:
+        if key.startswith("_") and key[1:].isdigit():
+            return resolve(int(key[1:]))
+        return key
+
+    def resolve(idx: Any) -> Any:
+        if not isinstance(idx, int) or isinstance(idx, bool):
+            return idx
+        if idx in TURBO_SPECIAL:
+            return TURBO_SPECIAL[idx]
+        if idx < 0 or idx >= len(arr):
+            return None
+        if idx in memo:
+            return memo[idx]
+
+        val = arr[idx]
+        if val is None or not isinstance(val, (list, dict)):
+            memo[idx] = val
+            return val
+
+        if isinstance(val, list):
+            if val and isinstance(val[0], str):
+                tag = val[0]
+                if tag in ("D", "B", "U", "Y") and len(val) >= 2:
+                    memo[idx] = val[1]
+                    return val[1]
+                if tag == "R" and len(val) >= 2:
+                    flags = val[2] if len(val) > 2 else ""
+                    regex_str = f"/{val[1]}/{flags}"
+                    memo[idx] = regex_str
+                    return regex_str
+                if tag in ("P", "E"):
+                    memo[idx] = None
+                    return None
+                if tag == "Z" and len(val) >= 2:
+                    return memo.get(val[1])
+                if tag == "S":
+                    out_set: list[Any] = []
+                    memo[idx] = out_set
+                    for item in val[1:]:
+                        out_set.append(resolve(item))
+                    return out_set
+                if tag == "M":
+                    out_map: dict[Any, Any] = {}
+                    memo[idx] = out_map
+                    for i in range(1, len(val) - 1, 2):
+                        out_map[resolve(val[i])] = resolve(val[i + 1])
+                    return out_map
+                if tag == "N" and len(val) >= 2 and isinstance(val[1], dict):
+                    out_null_obj: dict[Any, Any] = {}
+                    memo[idx] = out_null_obj
+                    for k, v_idx in val[1].items():
+                        out_null_obj[_resolve_key(k)] = resolve(v_idx)
+                    return out_null_obj
+
+            out_list: list[Any] = []
+            memo[idx] = out_list
+            for item in val:
+                out_list.append(resolve(item))
+            return out_list
+
+        out_dict: dict[Any, Any] = {}
+        memo[idx] = out_dict
+        for k, v_idx in val.items():
+            out_dict[_resolve_key(k)] = resolve(v_idx)
+        return out_dict
+
+    return resolve(0)
+
+
+def _extract_chatgpt_from_turbo(decoded: Any) -> dict[str, Any]:
+    if not isinstance(decoded, dict):
+        raise ShareFetchError("Decoded payload is not an object.")
+
+    candidates: list[dict[str, Any]] = []
+    if isinstance(decoded.get("loaderData"), dict):
+        candidates.append(decoded["loaderData"])
+    candidates.append(decoded)
+
+    route_payload: dict[str, Any] | None = None
+    for container in candidates:
+        for key, value in container.items():
+            if isinstance(key, str) and "routes/share." in key and isinstance(value, dict):
+                route_payload = value
+                break
+        if route_payload is not None:
+            break
+
+    if route_payload is None:
+        raise ShareFetchError("Could not find share route payload in response.")
+
+    inner = route_payload.get("data")
+    if isinstance(inner, dict) and "serverResponse" in inner:
+        sr = inner["serverResponse"]
+    else:
+        sr = route_payload.get("serverResponse")
+
+    if not isinstance(sr, dict):
+        raise ShareFetchError("Missing serverResponse in share route payload.")
+    if sr.get("type") == "error":
+        raise ShareFetchError(
+            str(sr.get("data") or sr.get("error") or "Server returned an error for this share link.")
+        )
+    data = sr.get("data")
+    if not isinstance(data, dict):
+        raise ShareFetchError("Missing conversation data in serverResponse.")
+    return data
+
+
+def _extract_chatgpt_from_html(html_text: str) -> dict[str, Any]:
+    chunks: list[str] = []
+    for match in ENQUEUE_RE.finditer(html_text):
+        try:
+            decoded_chunk = json.loads(match.group(1).strip())
+            if isinstance(decoded_chunk, str):
+                chunks.append(decoded_chunk)
+        except json.JSONDecodeError:
+            continue
+
+    if chunks:
+        return _extract_chatgpt_from_turbo(decode_turbo_stream("".join(chunks)))
+
+    next_match = NEXT_DATA_RE.search(html_text)
+    if next_match:
+        try:
+            next_data = json.loads(next_match.group(1))
+            sr = next_data["props"]["pageProps"]["serverResponse"]
+            if sr.get("type") == "error":
+                raise ShareFetchError(str(sr.get("data") or "Share link error"))
+            if isinstance(sr.get("data"), dict):
+                return sr["data"]
+        except (KeyError, TypeError, json.JSONDecodeError) as err:
+            raise ShareFetchError(f"Failed to parse __NEXT_DATA__: {err}") from err
+
+    raise ShareFetchError("Could not locate embedded conversation data in the ChatGPT page.")
+
+
+def _chatgpt_apply_references(text: str, metadata: dict[str, Any]) -> str:
+    refs = metadata.get("content_references")
+    if isinstance(refs, list) and refs:
+        candidates = [
+            ref
+            for ref in refs
+            if isinstance(ref, dict)
+            and isinstance(ref.get("start_idx"), int)
+            and isinstance(ref.get("end_idx"), int)
+            and ref["end_idx"] > ref["start_idx"]
+        ]
+        candidates.sort(key=lambda r: (r["start_idx"], r["end_idx"]), reverse=True)
+        last_start = len(text) + 1
+        for ref in candidates:
+            s, e = ref["start_idx"], ref["end_idx"]
+            if e > last_start or s < 0 or e > len(text):
+                continue
+            matched = ref.get("matched_text")
+            if isinstance(matched, str) and text[s:e] != matched:
+                continue
+            replacement = ref.get("alt")
+            if replacement is None:
+                replacement = ""
+            elif not isinstance(replacement, str):
+                replacement = str(replacement)
+            text = text[:s] + replacement + text[e:]
+            last_start = s
+
+    text = re.sub(r"\ue200[^\ue201]*\ue201", "", text)
+    text = re.sub(r"[\ue000-\uf8ff]", "", text)
+    return text
+
+
+def _chatgpt_render_body(msg: dict[str, Any]) -> str:
+    content = msg.get("content")
+    if not isinstance(content, dict):
+        return ""
+    metadata = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else {}
+    ct = content.get("content_type") or "text"
+
+    def _fmt_part(part: Any) -> str:
+        if isinstance(part, str):
+            return _chatgpt_apply_references(part, metadata)
+        if isinstance(part, dict):
+            pct = part.get("content_type")
+            if pct == "image_asset_pointer":
+                w, h = part.get("width"), part.get("height")
+                dims = f" ({w}x{h})" if w and h else ""
+                prompt = ((part.get("metadata") or {}).get("dalle") or {}).get("prompt")
+                return f"[Image{dims}: {prompt}]" if prompt else f"[Image{dims}]"
+            if isinstance(part.get("text"), str):
+                return _chatgpt_apply_references(part["text"], metadata)
+            if pct:
+                return f"[{pct}]"
+        return ""
+
+    if ct in ("text", "multimodal_text"):
+        parts = [_fmt_part(p) for p in (content.get("parts") or [])]
+        body = "\n\n".join(p.strip("\n") for p in parts if p and p.strip())
+        if not body and isinstance(content.get("text"), str):
+            body = _chatgpt_apply_references(content["text"], metadata)
+        return body.strip()
+    if ct == "code":
+        code = content.get("text") or ""
+        return fenced_code_block(code, str(content.get("language") or "")) if code.strip() else ""
+    if ct == "execution_output":
+        out = content.get("text") or ""
+        return fenced_code_block(out, "text") if out.strip() else ""
+    if ct == "thoughts":
+        blocks: list[str] = []
+        for item in content.get("thoughts") or []:
+            if isinstance(item, dict):
+                summary = (item.get("summary") or "").strip()
+                tbody = (item.get("content") or "").strip()
+                if summary and tbody:
+                    blocks.append(f"**{summary}**\n\n{tbody}")
+                elif tbody:
+                    blocks.append(tbody)
+                elif summary:
+                    blocks.append(f"**{summary}**")
+        return "\n\n".join(blocks).strip()
+    if ct == "reasoning_recap":
+        return (content.get("content") or "").strip()
+    if ct == "tether_quote":
+        qt = (content.get("text") or "").strip()
+        if not qt:
+            return ""
+        quoted = "\n".join(f"> {line}" if line else ">" for line in qt.splitlines())
+        title, url = content.get("title"), content.get("url")
+        if title and url:
+            quoted += f"\n\nSource: [{title}]({url})"
+        elif url:
+            quoted += f"\n\nSource: {url}"
+        return quoted
+    if ct == "system_error":
+        return f"**{content.get('name') or 'Error'}:** {content.get('text') or ''}".strip()
+    if isinstance(content.get("parts"), list):
+        parts = [_fmt_part(p) for p in content["parts"]]
+        return "\n\n".join(p.strip("\n") for p in parts if p and p.strip()).strip()
+    if isinstance(content.get("text"), str):
+        return _chatgpt_apply_references(content["text"], metadata).strip()
+    return ""
+
+
+def fetch_chatgpt(
+    url: str,
+    timeout: int,
+    include_thinking: bool,
+    include_tools: bool,
+    cdp_endpoint: str | None = None,
+) -> Conversation:
+    parsed = urllib.parse.urlparse(url)
+    path = parsed.path.rstrip("/")
+    share_id = path.split("/")[-1]
+    canonical_url = urllib.parse.urlunparse(("https", "chatgpt.com", path, "", "", ""))
+    data_path = path if path.endswith(".data") else f"{path}.data"
+    data_url = urllib.parse.urlunparse(("https", "chatgpt.com", data_path, "", "", ""))
+
+    data: dict[str, Any] | None = None
+    try:
+        _, _, raw_data = fetch_http(data_url, accept="*/*", timeout=timeout)
+        if raw_data.lstrip().startswith("["):
+            data = _extract_chatgpt_from_turbo(decode_turbo_stream(raw_data))
+    except (ShareFetchError, json.JSONDecodeError) as err:
+        # Surface explicit server errors immediately rather than masking them
+        if "Can't load shared conversation" in str(err):
+            raise
+
+    if data is None:
+        _, _, html_text = fetch_http(
+            canonical_url,
+            accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            timeout=timeout,
+        )
+        data = _extract_chatgpt_from_html(html_text)
+
+    nodes = data.get("linear_conversation")
+    if not (isinstance(nodes, list) and nodes):
+        mapping = data.get("mapping")
+        current_id = data.get("current_node")
+        if not (isinstance(mapping, dict) and isinstance(current_id, str)):
+            raise ShareFetchError("ChatGPT conversation has no linear_conversation or mapping.")
+        nodes = []
+        seen: set[str] = set()
+        while current_id and current_id not in seen:
+            seen.add(current_id)
+            node = mapping.get(current_id)
+            if not isinstance(node, dict):
+                break
+            nodes.append(node)
+            parent = node.get("parent")
+            current_id = parent if isinstance(parent, str) else ""
+        nodes.reverse()
+
+    turns: list[Turn] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        msg = node.get("message")
+        if not isinstance(msg, dict):
+            continue
+        meta = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else {}
+        if meta.get("is_visually_hidden_from_conversation"):
+            continue
+        author = msg.get("author") if isinstance(msg.get("author"), dict) else {}
+        role = author.get("role")
+        author_name = author.get("name")
+        ct = (msg.get("content") or {}).get("content_type")
+        recipient = msg.get("recipient")
+        channel = msg.get("channel")
+
+        is_thinking = (
+            ct in ("thoughts", "reasoning_recap")
+            or channel in ("analysis", "commentary")
+            or (role == "tool" and bool(meta.get("finished_text")))
+        )
+
+        if role == "system":
+            continue
+        if is_thinking:
+            if not (include_thinking or include_tools):
+                continue
+        elif role == "tool":
+            if not include_tools:
+                continue
+        elif role == "assistant":
+            if recipient not in (None, "all") and not include_tools:
+                continue
+        elif role != "user" and not include_tools:
+            continue
+
+        body = _chatgpt_render_body(msg)
+        if not body:
+            continue
+
+        if role == "user":
+            heading = "## User"
+        elif is_thinking:
+            ft = meta.get("finished_text")
+            heading = f"### Thinking ({ft})" if ft else "### Thinking"
+        elif role == "assistant":
+            heading = f"### Assistant -> {recipient}" if recipient not in (None, "all") else "## Assistant"
+        elif role == "tool":
+            heading = f"### Tool ({author_name})" if author_name else "### Tool"
+        else:
+            heading = f"## {str(role).capitalize()}"
+
+        turns.append(Turn(role=str(role or "unknown"), heading=heading, body=body))
+
+    return Conversation(
+        provider="ChatGPT",
+        title=(data.get("title") or "").strip() or "ChatGPT Conversation",
+        source_url=canonical_url,
+        share_id=share_id,
+        turns=turns,
+        model=data.get("model_slug") or data.get("default_model_slug"),
+        created=_format_timestamp(data.get("create_time")),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gemini Extractor (via batchexecute ujx1Bf RPC)
+# ---------------------------------------------------------------------------
+
+
+def _parse_batchexecute_ujx1bf(body: str) -> list[Any]:
+    for line in body.split("\n"):
+        s = line.strip()
+        if not s.startswith("[["):
+            continue
+        try:
+            outer = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(outer, list):
+            continue
+        for item in outer:
+            if (
+                isinstance(item, list)
+                and len(item) >= 3
+                and item[0] == "wrb.fr"
+                and item[1] == "ujx1Bf"
+                and isinstance(item[2], str)
+            ):
+                payload = json.loads(item[2])
+                if isinstance(payload, list) and payload and isinstance(payload[0], list):
+                    return payload[0]
+    raise ShareFetchError("Could not parse Gemini batchexecute share payload.")
+
+
+def fetch_gemini(
+    url: str,
+    timeout: int,
+    include_thinking: bool,
+    include_tools: bool,
+    cdp_endpoint: str | None = None,
+) -> Conversation:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.netloc.lower() == "g.co":
+        url = resolve_redirect(url, timeout=timeout)
+        parsed = urllib.parse.urlparse(url)
+
+    path = parsed.path.rstrip("/")
+    share_id = path.split("/")[-1]
+    canonical_url = f"https://gemini.google.com/share/{share_id}"
+
+    _, _, html_text = fetch_http(
+        canonical_url,
+        accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        timeout=timeout,
+    )
+    wiz_match = WIZ_DATA_RE.search(html_text)
+    if not wiz_match:
+        raise ShareFetchError("Could not locate WIZ_global_data in Gemini share page.")
+    wiz = json.loads(wiz_match.group(1))
+    bl = wiz.get("cfb2h")
+    fsid = wiz.get("FdrFJe")
+    if not bl or not fsid:
+        raise ShareFetchError("Missing Gemini batchexecute parameters (bl / f.sid).")
+
+    qs = urllib.parse.urlencode(
+        {
+            "rpcids": "ujx1Bf",
+            "source-path": f"/share/{share_id}",
+            "f.sid": fsid,
+            "bl": bl,
+            "hl": "en",
+            "rt": "c",
+        }
+    )
+    rpc_url = f"https://gemini.google.com/_/BardChatUi/data/batchexecute?{qs}"
+    freq = json.dumps([[["ujx1Bf", json.dumps([None, share_id]), None, "generic"]]])
+    form_data = urllib.parse.urlencode({"f.req": freq}).encode("utf-8")
+
+    _, _, rpc_body = fetch_http(
+        rpc_url,
+        accept="*/*",
+        timeout=timeout,
+        method="POST",
+        data=form_data,
+        extra_headers={"Content-Type": "application/x-www-form-urlencoded;charset=utf-8"},
+    )
+    root = _parse_batchexecute_ujx1bf(rpc_body)
+
+    raw_turns = root[1] if len(root) > 1 and isinstance(root[1], list) else []
+    meta = root[2] if len(root) > 2 and isinstance(root[2], list) else []
+    ts_arr = root[4] if len(root) > 4 and isinstance(root[4], list) else []
+
+    title = "Gemini Conversation"
+    if len(meta) > 1 and isinstance(meta[1], str) and meta[1].strip():
+        title = meta[1].strip()
+
+    model = None
+    if len(meta) > 7 and isinstance(meta[7], list) and len(meta[7]) > 2 and isinstance(meta[7][2], str):
+        model = meta[7][2].strip() or None
+
+    created = _format_timestamp(ts_arr[0]) if ts_arr else None
+
+    turns: list[Turn] = []
+    for turn in raw_turns:
+        if not isinstance(turn, list):
+            continue
+        # User query: turn[2][0] is a list of prompt string(s)
+        user_parts: list[str] = []
+        if len(turn) > 2 and isinstance(turn[2], list) and turn[2] and isinstance(turn[2][0], list):
+            for p in turn[2][0]:
+                if isinstance(p, str) and p.strip():
+                    user_parts.append(p.strip())
+        if user_parts:
+            turns.append(Turn(role="user", heading="## User", body="\n\n".join(user_parts)))
+
+        # Model response candidates: turn[3][0], selected id: turn[3][3]
+        if len(turn) > 3 and isinstance(turn[3], list) and turn[3] and isinstance(turn[3][0], list):
+            candidates = [c for c in turn[3][0] if isinstance(c, list) and c]
+            selected_id = turn[3][3] if len(turn[3]) > 3 and isinstance(turn[3][3], str) else None
+            chosen = None
+            if selected_id:
+                for c in candidates:
+                    if c[0] == selected_id:
+                        chosen = c
+                        break
+            if chosen is None and candidates:
+                chosen = candidates[0]
+
+            if chosen is not None:
+                if (include_thinking or include_tools) and len(chosen) > 37 and chosen[37]:
+                    thought_raw = chosen[37]
+                    thought_text = ""
+                    if isinstance(thought_raw, str):
+                        thought_text = thought_raw.strip()
+                    elif isinstance(thought_raw, list):
+                        thought_text = "\n\n".join(
+                            str(x).strip() for x in thought_raw if isinstance(x, str) and x.strip()
+                        )
+                    if thought_text:
+                        turns.append(
+                            Turn(role="thinking", heading="### Thinking", body=thought_text)
+                        )
+
+                if len(chosen) > 1 and isinstance(chosen[1], list):
+                    ans_parts = [p.strip() for p in chosen[1] if isinstance(p, str) and p.strip()]
+                    if ans_parts:
+                        turns.append(
+                            Turn(
+                                role="assistant",
+                                heading="## Assistant",
+                                body="\n\n".join(ans_parts),
+                            )
+                        )
+
+    return Conversation(
+        provider="Gemini",
+        title=title,
+        source_url=canonical_url,
+        share_id=share_id,
+        turns=turns,
+        model=model,
+        created=created,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Perplexity Extractor (via /rest/thread/<slug>)
+# ---------------------------------------------------------------------------
+
+
+def _perplexity_render_sources(entry: dict[str, Any]) -> str:
+    rows: list[tuple[str, str, str | None]] = []
+    for block in entry.get("blocks") or []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("intended_usage") == "sources_answer_mode":
+            smb = block.get("sources_mode_block") or {}
+            for row in smb.get("rows") or []:
+                wr = (row or {}).get("web_result") or {}
+                url = wr.get("url") or ""
+                name = (wr.get("name") or url).strip()
+                cit = str(row.get("citation")) if row.get("citation") is not None else None
+                if url:
+                    rows.append((name, url, cit))
+        elif block.get("intended_usage") == "web_results":
+            wrb = block.get("web_result_block") or {}
+            for wr in wrb.get("web_results") or []:
+                url = (wr or {}).get("url") or ""
+                name = ((wr or {}).get("name") or url).strip()
+                if url:
+                    rows.append((name, url, None))
+
+    if not rows:
+        for wr in entry.get("web_results") or []:
+            if isinstance(wr, dict) and wr.get("url"):
+                rows.append(((wr.get("name") or wr["url"]).strip(), wr["url"], None))
+
+    if not rows:
+        src_urls = (entry.get("sources") or {}).get("sources") if isinstance(entry.get("sources"), dict) else None
+        for url in src_urls or []:
+            if isinstance(url, str) and url.startswith("http"):
+                rows.append((url, url, None))
+
+    if not rows:
+        return ""
+
+    # Deduplicate while preserving citation numbering order
+    seen_urls: set[str] = set()
+    lines = ["### Sources", ""]
+    num = 1
+    for name, url, cit in rows:
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
+        label = cit if cit else str(num)
+        safe_name = name.replace("[", "\\[").replace("]", "\\]")
+        lines.append(f"{label}. [{safe_name}]({url})")
+        num += 1
+    return "\n".join(lines)
+
+
+def _perplexity_render_plan(entry: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for block in entry.get("blocks") or []:
+        if not isinstance(block, dict) or block.get("intended_usage") != "plan":
+            continue
+        pb = block.get("plan_block") or {}
+        for goal in pb.get("goals") or []:
+            desc = (goal or {}).get("description")
+            if desc:
+                parts.append(f"- {desc.strip()}")
+        for step in pb.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            swc = step.get("search_web_content") or {}
+            for q in swc.get("queries") or []:
+                qstr = (q or {}).get("query")
+                if qstr:
+                    parts.append(f"  - Search: `{qstr}`")
+    return "\n".join(parts).strip()
+
+
+def fetch_perplexity(
+    url: str,
+    timeout: int,
+    include_thinking: bool,
+    include_tools: bool,
+    cdp_endpoint: str | None = None,
+) -> Conversation:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.netloc.lower() == "pplx.ai":
+        url = resolve_redirect(url, timeout=timeout)
+        parsed = urllib.parse.urlparse(url)
+
+    path = parsed.path.rstrip("/")
+    slug = path.split("/")[-1]
+    if not slug:
+        raise ShareFetchError(f"Could not extract Perplexity thread slug from {url}")
+    canonical_url = urllib.parse.urlunparse(("https", "www.perplexity.ai", path, "", "", ""))
+
+    entries: list[dict[str, Any]] = []
+    cursor: str | None = None
+    offset = 0
+    for _ in range(20):
+        params = {
+            "with_parent_info": "true",
+            "with_schematized_response": "true",
+            "version": "2.18",
+            "source": "default",
+            "limit": "100",
+            "offset": str(offset),
+        }
+        if cursor:
+            params["cursor"] = cursor
+        api_url = (
+            f"https://www.perplexity.ai/rest/thread/{urllib.parse.quote(slug)}"
+            f"?{urllib.parse.urlencode(params)}"
+        )
+        status, _, raw = fetch_http(
+            api_url,
+            accept="application/json",
+            timeout=timeout,
+            allow_http_error_body=True,
+        )
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as err:
+            raise ShareFetchError(
+                f"Perplexity returned non-JSON response (HTTP {status})."
+            ) from err
+
+        if status >= 400 or "detail" in payload:
+            detail = payload.get("detail")
+            if isinstance(detail, dict):
+                msg = detail.get("message") or detail.get("error_code") or str(detail)
+            else:
+                msg = str(detail or f"HTTP {status}")
+            raise ShareFetchError(f"Perplexity error: {msg}")
+
+        page_entries = payload.get("entries") or []
+        entries.extend(e for e in page_entries if isinstance(e, dict))
+        if not payload.get("has_next_page"):
+            break
+        next_cursor = payload.get("next_cursor")
+        if next_cursor:
+            cursor = str(next_cursor)
+        elif page_entries:
+            offset += len(page_entries)
+        else:
+            break
+
+    if not entries:
+        raise ShareFetchError("Perplexity thread contains no entries.")
+
+    first = entries[0]
+    title = (first.get("thread_title") or first.get("query_str") or "Perplexity Thread").strip()
+    model = entries[-1].get("display_model") or first.get("display_model")
+    created = _format_timestamp(
+        first.get("entry_updated_datetime") or first.get("updated_datetime")
+    )
+
+    turns: list[Turn] = []
+    for entry in entries:
+        q = (entry.get("query_str") or "").strip()
+        if q:
+            turns.append(Turn(role="user", heading="## User", body=q))
+
+        if include_thinking or include_tools:
+            plan_md = _perplexity_render_plan(entry)
+            if plan_md:
+                turns.append(Turn(role="thinking", heading="### Thinking / Search Plan", body=plan_md))
+
+        answer_parts: list[str] = []
+        for block in entry.get("blocks") or []:
+            if not isinstance(block, dict):
+                continue
+            iu = block.get("intended_usage")
+            if iu == "ask_text" and isinstance(block.get("markdown_block"), dict):
+                mb = block["markdown_block"]
+                ans = mb.get("answer")
+                if not ans and isinstance(mb.get("chunks"), list):
+                    ans = "".join(str(c) for c in mb["chunks"])
+                if isinstance(ans, str) and ans.strip():
+                    ans = re.sub(r"\[(.*?)\]\(pplx://[^)]*\)", r"\1", ans)
+                    answer_parts.append(ans.strip())
+            elif iu in ("image_answer_mode", "media_items"):
+                mb = block.get("image_mode_block") or block.get("media_block") or {}
+                for mi in mb.get("media_items") or []:
+                    if isinstance(mi, dict) and mi.get("url"):
+                        name = mi.get("name") or "Image"
+                        img_url = mi.get("image") or mi["url"]
+                        answer_parts.append(f"![{name}]({img_url}) ([source]({mi['url']}))")
+            elif iu == "video_answer_mode":
+                vb = block.get("video_mode_block") or {}
+                for mi in vb.get("media_items") or []:
+                    if isinstance(mi, dict) and mi.get("url"):
+                        answer_parts.append(f"- Video: [{mi.get('name') or mi['url']}]({mi['url']})")
+
+        if not answer_parts:
+            fallback_ans = entry.get("answer") or entry.get("text")
+            if isinstance(fallback_ans, str) and fallback_ans.strip():
+                answer_parts.append(
+                    re.sub(r"\[(.*?)\]\(pplx://[^)]*\)", r"\1", fallback_ans).strip()
+                )
+
+        sources_md = _perplexity_render_sources(entry)
+        if sources_md:
+            answer_parts.append(sources_md)
+
+        if answer_parts:
+            turns.append(
+                Turn(
+                    role="assistant",
+                    heading="## Assistant",
+                    body="\n\n".join(answer_parts),
+                )
+            )
+
+    return Conversation(
+        provider="Perplexity",
+        title=title,
+        source_url=canonical_url,
+        share_id=slug,
+        turns=turns,
+        model=model,
+        created=created,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Claude Extractor (Direct API + Optional --cdp Chrome Session)
+# ---------------------------------------------------------------------------
+
+
+def _parse_claude_snapshot(
+    snap: dict[str, Any],
+    canonical_url: str,
+    share_id: str,
+    include_thinking: bool,
+    include_tools: bool,
+) -> Conversation:
+    title = (snap.get("name") or snap.get("title") or "Claude Conversation").strip()
+    model = snap.get("model")
+    created = _format_timestamp(snap.get("created_at") or snap.get("updated_at"))
+    messages = snap.get("chat_messages") or snap.get("messages") or []
+    turns: list[Turn] = []
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        sender = msg.get("sender") or msg.get("role") or ""
+        role = "user" if sender in ("human", "user") else "assistant"
+
+        content_blocks = msg.get("content")
+        if isinstance(content_blocks, list) and content_blocks:
+            for blk in content_blocks:
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type") or "text"
+                if btype == "thinking":
+                    if include_thinking or include_tools:
+                        ttext = (blk.get("thinking") or blk.get("text") or "").strip()
+                        if ttext:
+                            turns.append(
+                                Turn(role="thinking", heading="### Thinking", body=ttext)
+                            )
+                elif btype in ("tool_use", "tool_result"):
+                    if include_tools:
+                        tname = blk.get("name") or btype
+                        tbody = json.dumps(blk.get("input") or blk.get("content") or blk, indent=2)
+                        turns.append(
+                            Turn(
+                                role="tool",
+                                heading=f"### Tool ({tname})",
+                                body=fenced_code_block(tbody, "json"),
+                            )
+                        )
+                elif btype == "text":
+                    ttext = (blk.get("text") or "").strip()
+                    if ttext:
+                        turns.append(
+                            Turn(
+                                role=role,
+                                heading="## User" if role == "user" else "## Assistant",
+                                body=ttext,
+                            )
+                        )
+        else:
+            ttext = (msg.get("text") or "").strip()
+            if ttext:
+                turns.append(
+                    Turn(
+                        role=role,
+                        heading="## User" if role == "user" else "## Assistant",
+                        body=ttext,
+                    )
+                )
+
+    return Conversation(
+        provider="Claude",
+        title=title,
+        source_url=canonical_url,
+        share_id=share_id,
+        turns=turns,
+        model=model,
+        created=created,
+    )
+
+
+def fetch_claude(
+    url: str,
+    timeout: int,
+    include_thinking: bool,
+    include_tools: bool,
+    cdp_endpoint: str | None = None,
+) -> Conversation:
+    parsed = urllib.parse.urlparse(url)
+    path = parsed.path.rstrip("/")
+    share_id = path.split("/")[-1]
+    canonical_url = f"https://claude.ai/share/{share_id}"
+    api_path = f"/api/chat_snapshots/{share_id}?rendering_mode=messages&render_all_tools=true"
+    api_url = f"https://claude.ai{api_path}"
+
+    if cdp_endpoint:
+        js = f"""(async () => {{
+            if (document.title && document.title.toLowerCase().includes("just a moment")) {{
+                return {{ error: "CLOUDFLARE_CHALLENGE" }};
+            }}
+            try {{
+                const res = await fetch({json.dumps(api_path)}, {{ credentials: "include" }});
+                if (res.ok) {{
+                    return {{ snapshot: await res.json() }};
+                }}
+            }} catch (e) {{}}
+            const titleEl = document.querySelector(".tracking-tight.truncate, h1");
+            const nodes = Array.from(document.querySelectorAll('[data-testid="user-message"], [data-is-streaming]'));
+            const msgs = nodes.map(el => ({{
+                role: el.getAttribute("data-testid") === "user-message" ? "user" : "assistant",
+                html: el.innerHTML
+            }}));
+            return {{ dom: {{ title: titleEl ? titleEl.textContent.trim() : document.title, msgs }} }};
+        }})()"""
+        result = cdp_eval_on_url(cdp_endpoint, canonical_url, js, timeout=timeout)
+        if not isinstance(result, dict):
+            raise ShareFetchError("Unexpected empty response from Chrome CDP.")
+        if result.get("error") == "CLOUDFLARE_CHALLENGE":
+            raise ShareFetchError(
+                "Claude.ai is showing a Cloudflare check in Chrome. Complete it in the open browser tab, then re-run."
+            )
+        if isinstance(result.get("snapshot"), dict):
+            return _parse_claude_snapshot(
+                result["snapshot"], canonical_url, share_id, include_thinking, include_tools
+            )
+        dom = result.get("dom") or {}
+        turns: list[Turn] = []
+        for m in dom.get("msgs") or []:
+            body = html_to_markdown(m.get("html") or "")
+            if body:
+                role = m.get("role") or "assistant"
+                turns.append(
+                    Turn(
+                        role=role,
+                        heading="## User" if role == "user" else "## Assistant",
+                        body=body,
+                    )
+                )
+        raw_title = (dom.get("title") or "").strip()
+        raw_title = re.sub(r"\s*\|\s*Claude$", "", raw_title, flags=re.IGNORECASE).strip()
+        return Conversation(
+            provider="Claude",
+            title=raw_title or "Claude Conversation",
+            source_url=canonical_url,
+            share_id=share_id,
+            turns=turns,
+        )
+
+    try:
+        status, _, raw = fetch_http(
+            api_url,
+            accept="application/json",
+            timeout=timeout,
+            allow_http_error_body=True,
+        )
+        if status == 200 and raw.lstrip().startswith("{"):
+            snap = json.loads(raw)
+            return _parse_claude_snapshot(
+                snap, canonical_url, share_id, include_thinking, include_tools
+            )
+        raise ShareFetchError(f"Claude snapshot endpoint returned HTTP {status}.")
+    except ShareFetchError as err:
+        if "Cloudflare" in str(err):
+            raise ShareFetchError(
+                "Claude.ai is gated behind Cloudflare anti-bot protection for automated HTTP requests.\n"
+                "To download a Claude share link using your own browser session:\n"
+                "  1. Start Chrome with: google-chrome --remote-debugging-port=9222\n"
+                f"  2. Open {canonical_url} in Chrome\n"
+                f"  3. Run: chatlink2md --cdp http://localhost:9222 {canonical_url}"
+            ) from err
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Filename & CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def slugify_filename(title: str, share_id: str, provider: str) -> str:
+    """Build a safe, readable .md filename from a conversation title."""
+    slug = title.lower().strip()
+    slug = re.sub(r"[^\w\s-]", "", slug, flags=re.UNICODE)
+    slug = re.sub(r"[\s_]+", "-", slug).strip("-")
+    if len(slug) > 80:
+        slug = slug[:80].rstrip("-")
+    if not slug:
+        short_id = share_id[:12] if share_id else "conversation"
+        slug = f"{provider.lower()}-{short_id}"
+    return f"{slug}.md"
+
+
+def resolve_output_path(
+    output_arg: str | None, title: str, share_id: str, provider: str
+) -> Path | None:
+    """Determine destination Path, or None when writing to stdout."""
+    if output_arg == "-":
+        return None
+    default_name = slugify_filename(title, share_id, provider)
+    if not output_arg:
+        return Path.cwd() / default_name
+    path = Path(output_arg).expanduser()
+    if path.exists() and path.is_dir():
+        return path / default_name
+    if output_arg.endswith(os.sep) or (os.altsep and output_arg.endswith(os.altsep)):
+        path.mkdir(parents=True, exist_ok=True)
+        return path / default_name
+    return path
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="chatlink2md",
+        description=(
+            "Download a publicly shared ChatGPT, Gemini, Perplexity, or Claude "
+            "conversation thread as a Markdown file."
+        ),
+    )
+    parser.add_argument(
+        "url",
+        help="Public share URL (chatgpt.com/share/..., gemini.google.com/share/..., perplexity.ai/search/..., claude.ai/share/...)",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        help="Output .md file path, directory, or '-' for stdout (default: <title-slug>.md in cwd).",
+    )
+    parser.add_argument(
+        "--stdout",
+        action="store_true",
+        help="Print Markdown to stdout instead of writing a file.",
+    )
+    parser.add_argument(
+        "--include-thinking",
+        action="store_true",
+        help="Include model reasoning/thinking traces or search plans if present.",
+    )
+    parser.add_argument(
+        "--include-tools",
+        action="store_true",
+        help="Include tool calls, execution outputs, and thinking traces.",
+    )
+    parser.add_argument(
+        "--cdp",
+        metavar="ENDPOINT",
+        help="Chrome DevTools Protocol endpoint (e.g. http://localhost:9222), required for Cloudflare-gated links like Claude.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=30,
+        help="HTTP/CDP timeout in seconds (default: 30).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        provider, normalized_url = detect_provider(args.url)
+        fetchers = {
+            "chatgpt": fetch_chatgpt,
+            "gemini": fetch_gemini,
+            "perplexity": fetch_perplexity,
+            "claude": fetch_claude,
+        }
+        conv = fetchers[provider](
+            normalized_url,
+            timeout=args.timeout,
+            include_thinking=args.include_thinking,
+            include_tools=args.include_tools,
+            cdp_endpoint=args.cdp,
+        )
+        markdown = render_conversation_markdown(conv)
+    except ShareFetchError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
+
+    if args.stdout or args.output == "-":
+        try:
+            sys.stdout.write(markdown)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        return 0
+
+    out_path = resolve_output_path(args.output, conv.title, conv.share_id, conv.provider)
+    assert out_path is not None
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(markdown, encoding="utf-8")
+    print(f"Saved: {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
