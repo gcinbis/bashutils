@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-"""Download a publicly shared AI chat thread (ChatGPT, Gemini, Perplexity, Claude) as Markdown."""
+"""Download a shared AI chat thread (ChatGPT, Gemini, Perplexity, Claude) as Markdown.
+
+Public share links are fetched over plain HTTP. Links that require sign-in
+(workspace/organization-restricted shares, private threads) can be fetched with:
+  --browser        a Chrome window with a dedicated, persistent profile (sign in once)
+  --cdp ENDPOINT   an already running Chrome started with --remote-debugging-port
+  --cookies FILE   cookies exported from your browser (Netscape cookies.txt or JSON)
+"""
 
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import gzip
 import hashlib
 import html as html_lib
+import http.cookiejar
 import json
 import math
 import os
@@ -18,6 +27,8 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -79,6 +90,119 @@ class Conversation:
 
 
 # ---------------------------------------------------------------------------
+# Authenticated Session State (cookies file / signed-in browser)
+# ---------------------------------------------------------------------------
+
+# Hosts whose requests are routed through the signed-in browser when one is attached.
+BROWSER_HOSTS = {"chatgpt.com", "gemini.google.com", "www.perplexity.ai", "claude.ai"}
+
+
+class _Session:
+    """Process-wide credentials used by fetch_http()."""
+
+    def __init__(self) -> None:
+        self.opener: urllib.request.OpenerDirector | None = None  # urllib + cookie jar
+        self.curl_cookie_file: str | None = None  # same cookies, for the curl fallback
+        self.browser: BrowserSession | None = None
+
+    @property
+    def authenticated(self) -> bool:
+        return self.opener is not None or self.browser is not None
+
+
+SESSION = _Session()
+
+
+def _make_cookie(
+    domain: str, name: str, value: str, cpath: str, secure: bool, expires: Any
+) -> http.cookiejar.Cookie:
+    try:
+        exp = int(float(expires)) if expires not in (None, "", 0, "0") else None
+    except (TypeError, ValueError):
+        exp = None
+    return http.cookiejar.Cookie(
+        0, name, value, None, False,
+        domain, True, domain.startswith("."),
+        cpath or "/", True, secure, exp, exp is None, None, None, {},
+    )
+
+
+def _install_cookie_jar(jar: http.cookiejar.CookieJar) -> None:
+    """Use jar for urllib requests and mirror it to a temp file for the curl fallback."""
+    SESSION.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    fd, tmp_path = tempfile.mkstemp(prefix="chatlink2md-cookies-", suffix=".txt")
+    os.close(fd)
+    atexit.register(lambda: os.path.exists(tmp_path) and os.unlink(tmp_path))
+    with open(tmp_path, "w", encoding="utf-8") as fh:  # curl wants 0, not "", for session cookies
+        fh.write("# Netscape HTTP Cookie File\n")
+        for c in jar:
+            fh.write(
+                "\t".join(
+                    [
+                        c.domain,
+                        "TRUE" if c.domain.startswith(".") else "FALSE",
+                        c.path,
+                        "TRUE" if c.secure else "FALSE",
+                        str(c.expires or 0),
+                        c.name,
+                        c.value or "",
+                    ]
+                )
+                + "\n"
+            )
+    SESSION.curl_cookie_file = tmp_path
+
+
+def load_cookie_file(path: str) -> None:
+    """Load a Netscape cookies.txt or a JSON cookie export into the session."""
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8", errors="replace")
+    except OSError as err:
+        raise ShareFetchError(f"Could not read cookies file {path}: {err}") from err
+
+    jar = http.cookiejar.CookieJar()
+
+    def add(domain: str, name: str, value: str, cpath: str, secure: bool, expires: Any) -> None:
+        jar.set_cookie(_make_cookie(domain, name, value, cpath, secure, expires))
+
+    if text.lstrip().startswith(("[", "{")):
+        try:
+            items = json.loads(text)
+        except json.JSONDecodeError as err:
+            raise ShareFetchError(f"Cookies file {path} is not valid JSON: {err}") from err
+        if isinstance(items, dict):
+            items = items.get("cookies") or []
+        for c in items:
+            if isinstance(c, dict) and c.get("domain") and c.get("name"):
+                domain = str(c["domain"])
+                if not c.get("hostOnly", True) and not domain.startswith("."):
+                    domain = "." + domain
+                add(
+                    domain, str(c["name"]), str(c.get("value") or ""), str(c.get("path") or "/"),
+                    bool(c.get("secure")), c.get("expirationDate") or c.get("expires"),
+                )
+    else:
+        for line in text.splitlines():
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):]
+            elif line.startswith("#") or not line.strip():
+                continue
+            f = line.rstrip("\r\n").split("\t")
+            if len(f) == 6:  # empty value
+                f.append("")
+            if len(f) != 7:
+                continue
+            add(f[0], f[5], f[6], f[2], f[3].upper() == "TRUE", f[4])
+
+    if not len(jar):
+        raise ShareFetchError(
+            f"No cookies found in {path} (expected Netscape cookies.txt or a JSON cookie export)."
+        )
+
+    _install_cookie_jar(jar)
+
+
+# ---------------------------------------------------------------------------
 # HTTP & Cloudflare / Redirect Helpers
 # ---------------------------------------------------------------------------
 
@@ -131,6 +255,8 @@ def _curl_request(
     ]
     for k, v in (extra_headers or {}).items():
         cmd.extend(["-H", f"{k}: {v}"])
+    if SESSION.curl_cookie_file:
+        cmd.extend(["-b", SESSION.curl_cookie_file])
     if data is not None:
         cmd.extend(["--data-binary", "@-"])
     cmd.append(url)
@@ -170,7 +296,21 @@ def fetch_http(
     extra_headers: dict[str, str] | None = None,
     allow_http_error_body: bool = False,
 ) -> tuple[int, str, str]:
-    """Perform HTTP request via urllib, with curl fallback on TLS/403/429 blocks."""
+    """Perform HTTP request via urllib, with curl fallback on TLS/403/429 blocks.
+
+    When a signed-in browser is attached, provider requests run inside it instead,
+    so they carry the browser's login session and Cloudflare clearance.
+    """
+    if SESSION.browser is not None and SESSION.browser.handles(url):
+        status, final_url, body = SESSION.browser.fetch(url, accept, method, data, extra_headers)
+        if looks_like_cf_challenge(body):
+            raise ShareFetchError(
+                "Blocked by Cloudflare challenge/CAPTCHA; complete the check in the browser window."
+            )
+        if status >= 400 and not allow_http_error_body:
+            raise ShareFetchError(f"HTTP {status} while fetching {url}")
+        return status, final_url, body
+
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": accept,
@@ -181,8 +321,9 @@ def fetch_http(
         headers.update(extra_headers)
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    urlopen = SESSION.opener.open if SESSION.opener is not None else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen(req, timeout=timeout) as resp:
             body = _decompress_body(resp.read(), resp.headers.get("Content-Encoding"))
             final_url = resp.geturl()
             if looks_like_cf_challenge(body):
@@ -320,69 +461,252 @@ def _ws_recv_text(sock: socket.socket) -> str:
                 return b"".join(fragments).decode("utf-8", errors="replace")
 
 
-def cdp_eval_on_url(cdp_endpoint: str, target_url: str, js_expr: str, timeout: int) -> Any:
-    """Connect to an existing Chrome CDP endpoint, find or open target_url, and evaluate JS."""
-    base = cdp_endpoint.rstrip("/")
-    if not re.match(r"^https?://", base, re.IGNORECASE):
-        base = f"http://{base}"
+class BrowserSession:
+    """Runs requests inside a signed-in Chrome via the DevTools Protocol."""
 
-    try:
-        with urllib.request.urlopen(f"{base}/json/list", timeout=timeout) as r:
-            targets = json.loads(r.read().decode("utf-8"))
-    except Exception as err:
-        raise ShareFetchError(f"Could not connect to Chrome CDP at {base}: {err}") from err
+    def __init__(self, endpoint: str, timeout: int) -> None:
+        base = endpoint.rstrip("/")
+        if not re.match(r"^https?://", base, re.IGNORECASE):
+            base = f"http://{base}"
+        self.base = base
+        self.timeout = timeout
+        self.landing_url: str | None = None  # share page to show when a tab must be opened
+        self._socks: dict[str, socket.socket] = {}
+        self._next_id = 0
+        self._http_json("/json/version")  # fail early if the endpoint is unreachable
 
-    page_target = None
-    norm_target = target_url.rstrip("/")
-    for t in targets:
-        if t.get("type") == "page" and (t.get("url") or "").rstrip("/").startswith(norm_target):
-            page_target = t
-            break
+    def handles(self, url: str) -> bool:
+        parsed = urllib.parse.urlparse(url)
+        return parsed.scheme == "https" and parsed.netloc.lower() in BROWSER_HOSTS
 
-    if page_target is None:
-        # Open a new tab to target_url via CDP /json/new
-        new_url = f"{base}/json/new?{urllib.parse.quote(target_url, safe='')}"
-        req = urllib.request.Request(new_url, method="PUT")
+    def reset(self) -> None:
+        for sock in self._socks.values():
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._socks.clear()
+
+    def _http_json(self, path: str, method: str = "GET") -> Any:
+        req = urllib.request.Request(f"{self.base}{path}", method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                page_target = json.loads(r.read().decode("utf-8"))
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
         except Exception as err:
             raise ShareFetchError(
-                f"Failed to open {target_url} via Chrome CDP at {base}: {err}"
+                f"Could not reach Chrome DevTools at {self.base}: {err}"
             ) from err
 
-    ws_url = page_target.get("webSocketDebuggerUrl")
-    if not ws_url:
-        raise ShareFetchError("Chrome CDP target did not provide a webSocketDebuggerUrl.")
+    def _call(self, sock: socket.socket, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        self._next_id += 1
+        req_id = self._next_id
+        try:
+            _ws_send_text(sock, json.dumps({"id": req_id, "method": method, "params": params}))
+            while True:
+                msg = json.loads(_ws_recv_text(sock))
+                if msg.get("id") == req_id:
+                    return msg
+        except OSError as err:
+            raise ShareFetchError(f"Lost connection to the browser: {err}") from err
 
-    sock = _ws_connect(ws_url, timeout=timeout)
-    try:
-        req_id = 1
-        _ws_send_text(
+    def _eval(self, sock: socket.socket, js_expr: str) -> Any:
+        msg = self._call(
             sock,
-            json.dumps(
-                {
-                    "id": req_id,
-                    "method": "Runtime.evaluate",
-                    "params": {
-                        "expression": js_expr,
-                        "awaitPromise": True,
-                        "returnByValue": True,
-                    },
-                }
-            ),
+            "Runtime.evaluate",
+            {"expression": js_expr, "awaitPromise": True, "returnByValue": True},
         )
-        while True:
-            msg = json.loads(_ws_recv_text(sock))
-            if msg.get("id") == req_id:
-                if "error" in msg:
-                    raise ShareFetchError(f"CDP Runtime.evaluate error: {msg['error']}")
-                res = msg.get("result", {})
-                if "exceptionDetails" in res:
-                    raise ShareFetchError(f"CDP JS exception: {res['exceptionDetails']}")
-                return res.get("result", {}).get("value")
-    finally:
-        sock.close()
+        if "error" in msg:
+            raise ShareFetchError(f"CDP Runtime.evaluate error: {msg['error']}")
+        res = msg.get("result", {})
+        if "exceptionDetails" in res:
+            raise ShareFetchError(f"CDP JS exception: {res['exceptionDetails']}")
+        return res.get("result", {}).get("value")
+
+    def _page(self, open_url: str, prefix: str) -> socket.socket:
+        """Return a connection to a tab whose URL starts with prefix, opening open_url if needed."""
+        if prefix in self._socks:
+            return self._socks[prefix]
+
+        target = None
+        for t in self._http_json("/json/list"):
+            if t.get("type") == "page" and (t.get("url") or "").startswith(prefix):
+                target = t
+                break
+        if target is None:
+            print(f"Opening {open_url} in the browser...", file=sys.stderr)
+            target = self._http_json(
+                f"/json/new?{urllib.parse.quote(open_url, safe='')}", method="PUT"
+            )
+        ws_url = target.get("webSocketDebuggerUrl")
+        if not ws_url:
+            raise ShareFetchError("Chrome CDP target did not provide a webSocketDebuggerUrl.")
+        try:
+            sock = _ws_connect(ws_url, timeout=self.timeout)
+        except OSError as err:
+            raise ShareFetchError(f"Could not attach to the browser tab: {err}") from err
+
+        # Wait for navigation (including sign-in redirects that bounce back) to settle.
+        deadline = time.monotonic() + self.timeout
+        href = ""
+        try:
+            while True:
+                try:
+                    state = self._eval(sock, "({href: location.href, ready: document.readyState})")
+                except ShareFetchError:
+                    state = None  # execution context destroyed mid-navigation
+                if isinstance(state, dict):
+                    href = str(state.get("href") or "")
+                    if href.startswith(prefix) and state.get("ready") != "loading":
+                        break
+                if time.monotonic() > deadline:
+                    raise ShareFetchError(
+                        f"The browser tab did not reach {prefix} (currently at {href or 'an unknown page'})."
+                    )
+                time.sleep(0.3)
+        except BaseException:
+            sock.close()
+            raise
+        self._socks[prefix] = sock
+        return sock
+
+    def fetch(
+        self,
+        url: str,
+        accept: str,
+        method: str = "GET",
+        data: bytes | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, str, str]:
+        """Same-origin fetch() from a tab on the URL's site, with the browser's credentials."""
+        parsed = urllib.parse.urlparse(url)
+        origin = f"{parsed.scheme}://{parsed.netloc}/"
+        open_url = (
+            self.landing_url if self.landing_url and self.landing_url.startswith(origin) else origin
+        )
+        sock = self._page(open_url, origin)
+        opts: dict[str, Any] = {
+            "method": method,
+            "credentials": "include",
+            "headers": {"Accept": accept, **(extra_headers or {})},
+        }
+        if data is not None:
+            opts["body"] = data.decode("utf-8")
+        js = (
+            "(async () => { try {"
+            f" const r = await fetch({json.dumps(url)}, {json.dumps(opts)});"
+            " return {status: r.status, url: r.url, body: await r.text()};"
+            " } catch (e) { return {error: String(e)}; } })()"
+        )
+        result = self._eval(sock, js)
+        if not isinstance(result, dict):
+            raise ShareFetchError("Unexpected empty response from the browser.")
+        if result.get("error"):
+            raise ShareFetchError(f"Browser request to {url} failed: {result['error']}")
+        return int(result.get("status") or 0), str(result.get("url") or url), str(result.get("body") or "")
+
+    def eval_on_page(self, page_url: str, js_expr: str) -> Any:
+        """Evaluate JS in a tab showing page_url (opened if necessary)."""
+        return self._eval(self._page(page_url, page_url), js_expr)
+
+    def close_browser(self) -> None:
+        """Ask the whole browser to quit (only used for a browser we launched)."""
+        self.reset()
+        try:
+            ws_url = self._http_json("/json/version").get("webSocketDebuggerUrl")
+            sock = _ws_connect(ws_url, timeout=5)
+            try:
+                _ws_send_text(sock, json.dumps({"id": 1, "method": "Browser.close"}))
+                sock.settimeout(2)
+                sock.recv(1024)
+            finally:
+                sock.close()
+        except (ShareFetchError, OSError, TypeError, ValueError):
+            pass
+
+
+CHROME_APP_PATHS = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+)
+CHROME_COMMANDS = (
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "brave-browser",
+    "microsoft-edge",
+)
+
+
+def browser_profile_dir() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "chatlink2md" / "chrome-profile"
+
+
+def launch_browser(timeout: int) -> tuple[str, subprocess.Popen[bytes] | None]:
+    """Start (or reuse) Chrome with the dedicated chatlink2md profile.
+
+    Returns (cdp_endpoint, process); process is None when an instance was already running.
+    A separate profile is required: Chrome refuses remote debugging on the default one.
+    """
+    profile = browser_profile_dir()
+    profile.mkdir(parents=True, exist_ok=True)
+    os.chmod(profile, 0o700)  # holds login cookies
+    port_file = profile / "DevToolsActivePort"
+
+    def live_endpoint() -> str | None:
+        try:
+            port = int(port_file.read_text().splitlines()[0])
+            endpoint = f"http://127.0.0.1:{port}"
+            with urllib.request.urlopen(f"{endpoint}/json/version", timeout=2):
+                return endpoint
+        except (OSError, ValueError, IndexError):
+            return None
+
+    endpoint = live_endpoint()
+    if endpoint:
+        return endpoint, None
+
+    chrome = os.environ.get("CHATLINK2MD_CHROME")
+    if not chrome:
+        chrome = next((p for p in CHROME_APP_PATHS if os.path.exists(p)), None) or next(
+            (w for w in map(shutil.which, CHROME_COMMANDS) if w), None
+        )
+    if not chrome:
+        raise ShareFetchError(
+            "No Chrome/Chromium browser found for --browser. Set CHATLINK2MD_CHROME to its "
+            "executable, or start one yourself and use --cdp."
+        )
+
+    port_file.unlink(missing_ok=True)
+    try:
+        proc = subprocess.Popen(
+            [
+                chrome,
+                f"--user-data-dir={profile}",
+                "--remote-debugging-port=0",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as err:
+        raise ShareFetchError(f"Could not start {chrome}: {err}") from err
+
+    deadline = time.monotonic() + max(timeout, 20)
+    while time.monotonic() < deadline:
+        endpoint = live_endpoint()
+        if endpoint:
+            return endpoint, proc
+        if proc.poll() is not None:
+            break
+        time.sleep(0.2)
+    if proc.poll() is None:
+        proc.terminate()
+    raise ShareFetchError(f"{chrome} did not expose a DevTools port (profile: {profile}).")
 
 
 # ---------------------------------------------------------------------------
@@ -615,6 +939,12 @@ def detect_provider(raw_url: str) -> tuple[str, str]:
     raise ShareFetchError(
         f"Unsupported host '{parsed.netloc}'. Supported: ChatGPT, Gemini, Perplexity, Claude."
     )
+
+
+def _set_landing(canonical_url: str) -> None:
+    """Tell an attached browser which page to show if it has to open a tab."""
+    if SESSION.browser is not None:
+        SESSION.browser.landing_url = canonical_url
 
 
 def fenced_code_block(code: str, lang: str = "") -> str:
@@ -936,12 +1266,12 @@ def fetch_chatgpt(
     timeout: int,
     include_thinking: bool,
     include_tools: bool,
-    cdp_endpoint: str | None = None,
 ) -> Conversation:
     parsed = urllib.parse.urlparse(url)
     path = parsed.path.rstrip("/")
     share_id = path.split("/")[-1]
     canonical_url = urllib.parse.urlunparse(("https", "chatgpt.com", path, "", "", ""))
+    _set_landing(canonical_url)
     data_path = path if path.endswith(".data") else f"{path}.data"
     data_url = urllib.parse.urlunparse(("https", "chatgpt.com", data_path, "", "", ""))
 
@@ -1082,7 +1412,6 @@ def fetch_gemini(
     timeout: int,
     include_thinking: bool,
     include_tools: bool,
-    cdp_endpoint: str | None = None,
 ) -> Conversation:
     parsed = urllib.parse.urlparse(url)
     if parsed.netloc.lower() == "g.co":
@@ -1092,6 +1421,7 @@ def fetch_gemini(
     path = parsed.path.rstrip("/")
     share_id = path.split("/")[-1]
     canonical_url = f"https://gemini.google.com/share/{share_id}"
+    _set_landing(canonical_url)
 
     _, _, html_text = fetch_http(
         canonical_url,
@@ -1119,7 +1449,10 @@ def fetch_gemini(
     )
     rpc_url = f"https://gemini.google.com/_/BardChatUi/data/batchexecute?{qs}"
     freq = json.dumps([[["ujx1Bf", json.dumps([None, share_id]), None, "generic"]]])
-    form_data = urllib.parse.urlencode({"f.req": freq}).encode("utf-8")
+    form = {"f.req": freq}
+    if wiz.get("SNlM0e"):  # XSRF token, present (and required) when signed in
+        form["at"] = wiz["SNlM0e"]
+    form_data = urllib.parse.urlencode(form).encode("utf-8")
 
     _, _, rpc_body = fetch_http(
         rpc_url,
@@ -1290,7 +1623,6 @@ def fetch_perplexity(
     timeout: int,
     include_thinking: bool,
     include_tools: bool,
-    cdp_endpoint: str | None = None,
 ) -> Conversation:
     parsed = urllib.parse.urlparse(url)
     if parsed.netloc.lower() == "pplx.ai":
@@ -1302,6 +1634,7 @@ def fetch_perplexity(
     if not slug:
         raise ShareFetchError(f"Could not extract Perplexity thread slug from {url}")
     canonical_url = urllib.parse.urlunparse(("https", "www.perplexity.ai", path, "", "", ""))
+    _set_landing(canonical_url)
 
     entries: list[dict[str, Any]] = []
     cursor: str | None = None
@@ -1512,96 +1845,109 @@ def _parse_claude_snapshot(
     )
 
 
+def _claude_fetch_snapshot(share_id: str, timeout: int) -> dict[str, Any]:
+    query = "?rendering_mode=messages&render_all_tools=true"
+
+    def get_json(api_url: str) -> tuple[int, Any]:
+        status, _, raw = fetch_http(
+            api_url, accept="application/json", timeout=timeout, allow_http_error_body=True
+        )
+        try:
+            return status, json.loads(raw)
+        except json.JSONDecodeError:
+            return status, None
+
+    status, snap = get_json(f"https://claude.ai/api/chat_snapshots/{share_id}{query}")
+    if status == 200 and isinstance(snap, dict):
+        return snap
+
+    if SESSION.authenticated:
+        # Organization-restricted shares are served under the viewer's organization.
+        org_status, orgs = get_json("https://claude.ai/api/organizations")
+        if org_status == 200 and isinstance(orgs, list):
+            for org in orgs:
+                org_id = org.get("uuid") if isinstance(org, dict) else None
+                if not org_id:
+                    continue
+                s2, snap = get_json(
+                    f"https://claude.ai/api/organizations/{org_id}/chat_snapshots/{share_id}{query}"
+                )
+                if s2 == 200 and isinstance(snap, dict):
+                    return snap
+
+    raise ShareFetchError(f"Claude snapshot endpoint returned HTTP {status}.")
+
+
+def _claude_scrape_dom(browser: BrowserSession, canonical_url: str, share_id: str) -> Conversation:
+    """Last resort: read the rendered conversation out of the browser tab."""
+    js = """(async () => {
+        const sel = '[data-testid="user-message"], [data-is-streaming]';
+        for (let i = 0; i < 20 && !document.querySelector(sel); i++) {
+            await new Promise(r => setTimeout(r, 500));
+        }
+        const titleEl = document.querySelector(".tracking-tight.truncate, h1");
+        const msgs = Array.from(document.querySelectorAll(sel)).map(el => ({
+            role: el.getAttribute("data-testid") === "user-message" ? "user" : "assistant",
+            html: el.innerHTML
+        }));
+        return { title: titleEl ? titleEl.textContent.trim() : document.title, msgs };
+    })()"""
+    dom = browser.eval_on_page(canonical_url, js)
+    if not isinstance(dom, dict):
+        raise ShareFetchError("Unexpected empty response from the browser.")
+    turns: list[Turn] = []
+    for m in dom.get("msgs") or []:
+        body = html_to_markdown(m.get("html") or "")
+        if body:
+            role = m.get("role") or "assistant"
+            turns.append(
+                Turn(
+                    role=role,
+                    heading="## User" if role == "user" else "## Assistant",
+                    body=body,
+                )
+            )
+    raw_title = (dom.get("title") or "").strip()
+    raw_title = re.sub(r"\s*\|\s*Claude$", "", raw_title, flags=re.IGNORECASE).strip()
+    return Conversation(
+        provider="Claude",
+        title=raw_title or "Claude Conversation",
+        source_url=canonical_url,
+        share_id=share_id,
+        turns=turns,
+    )
+
+
 def fetch_claude(
     url: str,
     timeout: int,
     include_thinking: bool,
     include_tools: bool,
-    cdp_endpoint: str | None = None,
 ) -> Conversation:
     parsed = urllib.parse.urlparse(url)
     path = parsed.path.rstrip("/")
     share_id = path.split("/")[-1]
     canonical_url = f"https://claude.ai/share/{share_id}"
-    api_path = f"/api/chat_snapshots/{share_id}?rendering_mode=messages&render_all_tools=true"
-    api_url = f"https://claude.ai{api_path}"
-
-    if cdp_endpoint:
-        js = f"""(async () => {{
-            if (document.title && document.title.toLowerCase().includes("just a moment")) {{
-                return {{ error: "CLOUDFLARE_CHALLENGE" }};
-            }}
-            try {{
-                const res = await fetch({json.dumps(api_path)}, {{ credentials: "include" }});
-                if (res.ok) {{
-                    return {{ snapshot: await res.json() }};
-                }}
-            }} catch (e) {{}}
-            const titleEl = document.querySelector(".tracking-tight.truncate, h1");
-            const nodes = Array.from(document.querySelectorAll('[data-testid="user-message"], [data-is-streaming]'));
-            const msgs = nodes.map(el => ({{
-                role: el.getAttribute("data-testid") === "user-message" ? "user" : "assistant",
-                html: el.innerHTML
-            }}));
-            return {{ dom: {{ title: titleEl ? titleEl.textContent.trim() : document.title, msgs }} }};
-        }})()"""
-        result = cdp_eval_on_url(cdp_endpoint, canonical_url, js, timeout=timeout)
-        if not isinstance(result, dict):
-            raise ShareFetchError("Unexpected empty response from Chrome CDP.")
-        if result.get("error") == "CLOUDFLARE_CHALLENGE":
-            raise ShareFetchError(
-                "Claude.ai is showing a Cloudflare check in Chrome. Complete it in the open browser tab, then re-run."
-            )
-        if isinstance(result.get("snapshot"), dict):
-            return _parse_claude_snapshot(
-                result["snapshot"], canonical_url, share_id, include_thinking, include_tools
-            )
-        dom = result.get("dom") or {}
-        turns: list[Turn] = []
-        for m in dom.get("msgs") or []:
-            body = html_to_markdown(m.get("html") or "")
-            if body:
-                role = m.get("role") or "assistant"
-                turns.append(
-                    Turn(
-                        role=role,
-                        heading="## User" if role == "user" else "## Assistant",
-                        body=body,
-                    )
-                )
-        raw_title = (dom.get("title") or "").strip()
-        raw_title = re.sub(r"\s*\|\s*Claude$", "", raw_title, flags=re.IGNORECASE).strip()
-        return Conversation(
-            provider="Claude",
-            title=raw_title or "Claude Conversation",
-            source_url=canonical_url,
-            share_id=share_id,
-            turns=turns,
-        )
+    _set_landing(canonical_url)
 
     try:
-        status, _, raw = fetch_http(
-            api_url,
-            accept="application/json",
-            timeout=timeout,
-            allow_http_error_body=True,
-        )
-        if status == 200 and raw.lstrip().startswith("{"):
-            snap = json.loads(raw)
-            return _parse_claude_snapshot(
-                snap, canonical_url, share_id, include_thinking, include_tools
-            )
-        raise ShareFetchError(f"Claude snapshot endpoint returned HTTP {status}.")
+        snap = _claude_fetch_snapshot(share_id, timeout)
     except ShareFetchError as err:
+        if SESSION.browser is not None:
+            try:
+                conv = _claude_scrape_dom(SESSION.browser, canonical_url, share_id)
+            except ShareFetchError:
+                conv = None
+            if conv is not None and conv.turns:
+                return conv
+            raise
         if "Cloudflare" in str(err):
             raise ShareFetchError(
                 "Claude.ai is gated behind Cloudflare anti-bot protection for automated HTTP requests.\n"
-                "To download a Claude share link using your own browser session:\n"
-                "  1. Start Chrome with: google-chrome --remote-debugging-port=9222\n"
-                f"  2. Open {canonical_url} in Chrome\n"
-                f"  3. Run: chatlink2md --cdp http://localhost:9222 {canonical_url}"
+                f"Fetch it through a real browser instead: chatlink2md --browser {canonical_url}"
             ) from err
         raise
+    return _parse_claude_snapshot(snap, canonical_url, share_id, include_thinking, include_tools)
 
 
 # ---------------------------------------------------------------------------
@@ -1640,17 +1986,54 @@ def resolve_output_path(
     return path
 
 
+SIGN_IN_HELP = r"""Fetching links that require sign-in (private or workspace-restricted threads):
+
+  --cookies FILE   Most reliable. In the browser where you are ALREADY signed in,
+                   export cookies with a "cookies.txt" extension (e.g. "Get
+                   cookies.txt LOCALLY"), then pass the saved file. This reuses
+                   your real session, so there is no fresh verification step.
+                   Keep the file private and delete it when done.
+
+  --browser        Opens Chrome with a dedicated profile under ~/.config/chatlink2md;
+                   sign in there once and it is remembered. May get stuck on sites
+                   with automated-browser verification (e.g. Cloudflare Turnstile).
+
+  --cdp ENDPOINT   Attach to a Chrome YOU started with remote debugging.
+
+Opening a DevTools endpoint (for --cdp):
+
+  1. Fully quit Chrome first, then start it with a debugging port and a separate
+     profile directory (the default profile refuses remote debugging):
+
+       macOS:
+         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+           --remote-debugging-port=9222 \
+           --user-data-dir="$HOME/.config/chatlink2md/cdp"
+
+       Linux:
+         google-chrome --remote-debugging-port=9222 \
+           --user-data-dir="$HOME/.config/chatlink2md/cdp"
+
+  2. In that Chrome window, open the share link and sign in if prompted.
+  3. Run: chatlink2md --cdp http://localhost:9222 <share-url>
+
+  Confirm the port is live with:  curl http://localhost:9222/json/version
+"""
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="chatlink2md",
         description=(
-            "Download a publicly shared ChatGPT, Gemini, Perplexity, or Claude "
+            "Download a shared ChatGPT, Gemini, Perplexity, or Claude "
             "conversation thread as a Markdown file."
         ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=SIGN_IN_HELP,
     )
     parser.add_argument(
         "url",
-        help="Public share URL (chatgpt.com/share/..., gemini.google.com/share/..., perplexity.ai/search/..., claude.ai/share/...)",
+        help="Share URL (chatgpt.com/share/..., gemini.google.com/share/..., perplexity.ai/search/..., claude.ai/share/...)",
     )
     parser.add_argument(
         "-o",
@@ -1672,10 +2055,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Include tool calls, execution outputs, and thinking traces.",
     )
-    parser.add_argument(
+    auth = parser.add_mutually_exclusive_group()
+    auth.add_argument(
+        "--browser",
+        action="store_true",
+        help=(
+            "Fetch through a Chrome window with a dedicated persistent profile; "
+            "for sign-in required or Cloudflare-gated links."
+        ),
+    )
+    auth.add_argument(
         "--cdp",
         metavar="ENDPOINT",
-        help="Chrome DevTools Protocol endpoint (e.g. http://localhost:9222), required for Cloudflare-gated links like Claude.",
+        help=(
+            "Fetch through an already running Chrome via its DevTools endpoint "
+            "(e.g. http://localhost:9222). See 'Opening a DevTools endpoint' below."
+        ),
+    )
+    auth.add_argument(
+        "--cookies",
+        metavar="FILE",
+        help=(
+            "Send cookies from FILE (Netscape cookies.txt or JSON export) with plain HTTP "
+            "requests. Keep this file private; Cloudflare-gated sites may still need --browser."
+        ),
     )
     parser.add_argument(
         "--timeout",
@@ -1686,27 +2089,79 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+SIGN_IN_HINT = (
+    "If this link requires sign-in, retry with --cookies FILE "
+    "(or --browser / --cdp); see --help."
+)
+MAX_BROWSER_RETRIES = 3
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    launched: subprocess.Popen[bytes] | None = None
     try:
         provider, normalized_url = detect_provider(args.url)
+        if args.cookies:
+            load_cookie_file(args.cookies)
+        elif args.browser or args.cdp:
+            endpoint = args.cdp
+            if args.browser:
+                endpoint, launched = launch_browser(args.timeout)
+            SESSION.browser = BrowserSession(endpoint, args.timeout)
+
         fetchers = {
             "chatgpt": fetch_chatgpt,
             "gemini": fetch_gemini,
             "perplexity": fetch_perplexity,
             "claude": fetch_claude,
         }
-        conv = fetchers[provider](
-            normalized_url,
-            timeout=args.timeout,
-            include_thinking=args.include_thinking,
-            include_tools=args.include_tools,
-            cdp_endpoint=args.cdp,
+        # With a browser on an interactive terminal, let the user sign in and retry.
+        interactive = (
+            SESSION.browser is not None and sys.stdin.isatty() and sys.stderr.isatty()
         )
-        markdown = render_conversation_markdown(conv)
+        attempt = 0
+        while True:
+            try:
+                conv = fetchers[provider](
+                    normalized_url,
+                    timeout=args.timeout,
+                    include_thinking=args.include_thinking,
+                    include_tools=args.include_tools,
+                )
+                markdown = render_conversation_markdown(conv)
+                break
+            except ShareFetchError as err:
+                attempt += 1
+                if not interactive or attempt > MAX_BROWSER_RETRIES:
+                    raise
+                print(
+                    f"Error: {err}\n"
+                    "Sign in (or complete any verification) in the browser window, "
+                    "then press Enter to retry; Ctrl-C to abort.",
+                    file=sys.stderr,
+                )
+                input()
+                SESSION.browser.reset()
     except ShareFetchError as err:
         print(f"Error: {err}", file=sys.stderr)
+        if not SESSION.authenticated:
+            print(SIGN_IN_HINT, file=sys.stderr)
         return 1
+    except (KeyboardInterrupt, EOFError):
+        print("Aborted.", file=sys.stderr)
+        return 130
+    finally:
+        if SESSION.browser is not None:
+            if launched is not None:
+                SESSION.browser.close_browser()
+                try:
+                    launched.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    launched.terminate()
+            else:
+                SESSION.browser.reset()
+        elif launched is not None:
+            launched.terminate()
 
     if args.stdout or args.output == "-":
         try:
