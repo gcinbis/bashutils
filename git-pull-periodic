@@ -7,17 +7,17 @@ shopt -s expand_aliases
 function __main__()
 {
     if [[ "$#" != 1 ]]; then
-        echo 'gitpull-periodic <NumUpdatesPerHour>'
+        echo 'git-pull-periodic <NumUpdatesPerHour>'
         echo 'Periodically run git pull in the current repository.'
         echo "Error: invalid number of input arguments ($#)"
         return 1
     else
         let sleep_seconds=3600/$1
-        echo "Running gitpull-periodic at $PWD" 
+        echo "Running git-pull-periodic at $PWD" 
         while true; do 
             git pull
             last_time="$(command date -u +%s)"
-            echo "Running gitpull-periodic at $PWD" 
+            echo "Running git-pull-periodic at $PWD" 
             echo "" # readability
             printf "Last update: "
             date
