@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""grep-hl: Highlight grep matches while keeping all text unchanged."""
+
+import locale
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+# GNU grep long options from `grep --help`.
+LONG_NO_ARG = {
+    "extended-regexp",
+    "fixed-strings",
+    "basic-regexp",
+    "perl-regexp",
+    "ignore-case",
+    "no-ignore-case",
+    "word-regexp",
+    "line-regexp",
+    "null-data",
+    "no-messages",
+    "invert-match",
+    "version",
+    "help",
+    "byte-offset",
+    "line-number",
+    "line-buffered",
+    "with-filename",
+    "no-filename",
+    "only-matching",
+    "quiet",
+    "silent",
+    "text",
+    "recursive",
+    "dereference-recursive",
+    "files-without-match",
+    "files-with-matches",
+    "count",
+    "initial-tab",
+    "null",
+    "no-group-separator",
+    "binary",
+}
+
+LONG_REQ_ARG = {
+    "regexp",
+    "file",
+    "max-count",
+    "label",
+    "binary-files",
+    "directories",
+    "devices",
+    "include",
+    "exclude",
+    "exclude-from",
+    "exclude-dir",
+    "before-context",
+    "after-context",
+    "context",
+    "group-separator",
+}
+
+LONG_OPT_ARG = {"color", "colour"}
+ALL_LONG_OPTS = LONG_NO_ARG | LONG_REQ_ARG | LONG_OPT_ARG
+
+SHORT_REQ_ARG = set("efmdDBAC")
+MATCHER_SHORT = set("GEFP")
+MATCHER_LONG = {
+    "basic-regexp": "G",
+    "extended-regexp": "E",
+    "fixed-strings": "F",
+    "perl-regexp": "P",
+}
+PASSTHROUGH_DISABLE_SHORT = set("vclLqoV")
+PASSTHROUGH_DISABLE_LONG = {
+    "invert-match",
+    "count",
+    "files-with-matches",
+    "files-without-match",
+    "quiet",
+    "silent",
+    "only-matching",
+    "version",
+}
+
+ERE_META = set(r"\.^$*+?{}[]()|")
+BRE_META = set(r"\.^$*[")
+PCRE_LEADING_VERB_RE = re.compile(r"^((?:\(\*[A-Z0-9_=]+\))+)(.*)$", re.DOTALL)
+
+
+def show_help(file=sys.stdout) -> None:
+    print(
+        """Usage: grep-hl [GREP_OPTION]... PATTERNS [FILE]...
+       grep-hl [GREP_OPTION]... -e PATTERNS ... [FILE]...
+       grep-hl [GREP_OPTION]... -f PATTERN_FILE ... [FILE]...
+
+Highlight matches using grep while printing all lines unchanged.
+Defaults to --color=auto when no --color/--colour option is given;
+all standard grep options (e.g. -i, -E, -F, -P, -G, -w, -x, -n, -H, -r,
+-e, -f, --include, --exclude, --color=always) are supported.
+
+Examples:
+  grep-hl 'ERROR|WARN' app.log
+  cat app.log | grep-hl -i error
+  grep-hl -F 'a[0].b' file.txt
+  grep-hl --color=always -n 'TODO' src/ -r | less -R
+  grep-hl -w foo file.txt""",
+        file=file,
+    )
+
+
+def resolve_long_option(name: str) -> str | None:
+    """Resolve an exact or unambiguous GNU long option name."""
+    if name in ALL_LONG_OPTS:
+        return name
+    matches = [opt for opt in ALL_LONG_OPTS if opt.startswith(name)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def escape_ere(s: str) -> str:
+    """Escape a fixed string for ERE/PCRE."""
+    return "".join(("\\" + c) if c in ERE_META else c for c in s)
+
+
+def is_utf8_locale() -> bool:
+    for var in ("LC_ALL", "LC_CTYPE", "LANG"):
+        val = os.environ.get(var)
+        if val:
+            return "UTF-8" in val.upper() or "UTF8" in val.upper()
+    return "UTF-8" in locale.getpreferredencoding(False).upper()
+
+
+def is_word_bounded_literal(s: str) -> bool:
+    return bool(s) and (s[0].isalnum() or s[0] == "_") and (s[-1].isalnum() or s[-1] == "_")
+
+
+def split_pcre_verbs(pat: str) -> tuple[str, str]:
+    m = PCRE_LEADING_VERB_RE.match(pat)
+    if m:
+        return m.group(1), m.group(2)
+    return "", pat
+
+
+def read_pattern_file(path: str) -> list[str]:
+    """Read grep -f pattern lines using surrogateescape to preserve arbitrary bytes."""
+    if path == "-":
+        raw = sys.stdin.buffer.read()
+    else:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    if not raw:
+        return []
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    return [line.decode("utf-8", errors="surrogateescape") for line in raw.split(b"\n")]
+
+
+def load_pattern_sources(pattern_specs: list[tuple[str, str]]) -> list[tuple[str, list[str]]]:
+    """Expand -e and -f pattern specs into lists of individual pattern lines."""
+    sources = []
+    for kind, val in pattern_specs:
+        if kind == "e":
+            sources.append(("e", val.split("\n")))
+        else:
+            try:
+                sources.append(("f", read_pattern_file(val)))
+            except OSError as exc:
+                print(f"grep-hl: {val}: {exc.strerror}", file=sys.stderr)
+                sys.exit(2)
+    return sources
+
+
+def parse_args(argv: list[str]) -> dict:
+    """Parse grep-compatible CLI arguments."""
+    posixly_correct = "POSIXLY_CORRECT" in os.environ
+    items = []
+    pattern_specs = []
+    positionals = []
+
+    matcher = None
+    conflicting_matchers = False
+    has_color = False
+    has_word = False
+    has_line = False
+    disable_passthrough = False
+    missing_arg = False
+    saw_help = False
+    saw_double_dash = False
+
+    def set_matcher(m: str) -> None:
+        nonlocal matcher, conflicting_matchers
+        if matcher is not None and matcher != m:
+            conflicting_matchers = True
+        matcher = m
+
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--":
+            saw_double_dash = True
+            positionals.extend(argv[i + 1 :])
+            break
+
+        if tok.startswith("--"):
+            body = tok[2:]
+            raw_name, has_eq, val = body.partition("=")
+            opt = resolve_long_option(raw_name)
+            if opt == "help":
+                saw_help = True
+            if opt in MATCHER_LONG:
+                set_matcher(MATCHER_LONG[opt])
+            if opt in ("color", "colour"):
+                has_color = True
+            if opt == "word-regexp":
+                has_word = True
+            if opt == "line-regexp":
+                has_line = True
+            if opt in PASSTHROUGH_DISABLE_LONG:
+                disable_passthrough = True
+
+            if opt in LONG_REQ_ARG:
+                if not has_eq:
+                    if i + 1 >= n:
+                        missing_arg = True
+                        items.append(("opt", tok))
+                        i += 1
+                        continue
+                    val = argv[i + 1]
+                    i += 1
+                if opt in ("regexp", "file"):
+                    kind = "e" if opt == "regexp" else "f"
+                    items.append((f"pat_{kind}", tok if has_eq else (tok, val)))
+                    pattern_specs.append((kind, val))
+                else:
+                    items.append(("opt", tok))
+                    if not has_eq:
+                        items.append(("opt", val))
+            else:
+                items.append(("opt", tok))
+            i += 1
+            continue
+
+        if tok.startswith("-") and len(tok) > 1:
+            parts = []
+            j = 1
+            tlen = len(tok)
+            while j < tlen:
+                ch = tok[j]
+                if ch in SHORT_REQ_ARG:
+                    if j + 1 < tlen:
+                        val = tok[j + 1 :]
+                        attached = True
+                    elif i + 1 < n:
+                        val = argv[i + 1]
+                        i += 1
+                        attached = False
+                    else:
+                        missing_arg = True
+                        parts.append(("flag", ch))
+                        j += 1
+                        continue
+                    if ch in ("e", "f"):
+                        parts.append((ch, val, attached))
+                        pattern_specs.append((ch, val))
+                    else:
+                        parts.append(("argflag", ch, val, attached))
+                    break
+                elif ch.isdigit():
+                    k = j
+                    while k < tlen and tok[k].isdigit():
+                        k += 1
+                    parts.append(("digits", tok[j:k]))
+                    j = k
+                else:
+                    if ch in MATCHER_SHORT:
+                        set_matcher(ch)
+                    elif ch == "w":
+                        has_word = True
+                    elif ch == "x":
+                        has_line = True
+                    elif ch in PASSTHROUGH_DISABLE_SHORT:
+                        disable_passthrough = True
+                    parts.append(("flag", ch))
+                    j += 1
+            items.append(("cluster", parts))
+            i += 1
+            continue
+
+        positionals.append(tok)
+        i += 1
+        if posixly_correct:
+            positionals.extend(argv[i:])
+            break
+
+    return {
+        "items": items,
+        "pattern_specs": pattern_specs,
+        "positionals": positionals,
+        "matcher": matcher or "G",
+        "conflicting_matchers": conflicting_matchers,
+        "has_color": has_color,
+        "has_word": has_word,
+        "has_line": has_line,
+        "disable_passthrough": disable_passthrough,
+        "missing_arg": missing_arg,
+        "saw_help": saw_help,
+        "saw_double_dash": saw_double_dash,
+    }
+
+
+def rebuild_options(
+    items: list,
+    drop_short: set[str] = frozenset(),
+    drop_long_matchers: bool = False,
+    drop_word_line_long: bool = False,
+    strip_pattern_flags: bool = False,
+) -> list[str]:
+    """Reconstruct grep options while optionally stripping specific flags."""
+    out = []
+    for item in items:
+        kind = item[0]
+        if kind == "opt":
+            tok = item[1]
+            if tok.startswith("--"):
+                opt = resolve_long_option(tok[2:].split("=", 1)[0])
+                if drop_long_matchers and opt in MATCHER_LONG:
+                    continue
+                if drop_word_line_long and opt in ("word-regexp", "line-regexp"):
+                    continue
+            out.append(tok)
+        elif kind in ("pat_e", "pat_f"):
+            if strip_pattern_flags:
+                continue
+            raw = item[1]
+            out.extend(raw if isinstance(raw, tuple) else (raw,))
+        elif kind == "cluster":
+            buf = "-"
+            trailing = []
+            for p in item[1]:
+                pk = p[0]
+                if pk == "flag":
+                    if p[1] not in drop_short:
+                        buf += p[1]
+                elif pk == "digits":
+                    buf += p[1]
+                elif pk in ("e", "f"):
+                    if strip_pattern_flags:
+                        continue
+                    _, val, attached = p
+                    buf += pk
+                    if attached:
+                        buf += val
+                    else:
+                        trailing.append(val)
+                elif pk == "argflag":
+                    _, ch, val, attached = p
+                    buf += ch
+                    if attached:
+                        buf += val
+                    else:
+                        trailing.append(val)
+            if buf != "-":
+                out.append(buf)
+            out.extend(trailing)
+    return out
+
+
+def emit_transformed_sources(
+    opts: list[str],
+    sources: list[tuple[str, list[str]]],
+    transform_fn,
+    tmpdir_obj: tempfile.TemporaryDirectory | None,
+) -> tempfile.TemporaryDirectory | None:
+    """Append transformed -e / -f options and trailing -e '$' to opts."""
+    for kind, lines in sources:
+        transformed = [transform_fn(line) for line in lines]
+        if kind == "e":
+            opts.extend(["-e", "\n".join(transformed)])
+        else:
+            if tmpdir_obj is None:
+                tmpdir_obj = tempfile.TemporaryDirectory(prefix="grep-hl-")
+            pfile = os.path.join(tmpdir_obj.name, f"pats_{len(opts)}.txt")
+            content = "\n".join(transformed) + ("\n" if transformed else "")
+            with open(pfile, "wb") as fh:
+                fh.write(content.encode("utf-8", errors="surrogateescape"))
+            opts.extend(["-f", pfile])
+    opts.extend(["-e", "$"])
+    return tmpdir_obj
+
+
+def exec_or_run(cmd: list[str], tmpdir_obj: tempfile.TemporaryDirectory | None) -> int:
+    if tmpdir_obj is None:
+        os.execvp("grep", cmd)
+    proc = subprocess.run(cmd)
+    return (128 + (-proc.returncode)) if proc.returncode < 0 else proc.returncode
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if not argv:
+        show_help(file=sys.stderr)
+        return 2
+
+    parsed = parse_args(argv)
+    if parsed["saw_help"]:
+        show_help()
+        return 0
+
+    color_prefix = [] if parsed["has_color"] else ["--color=auto"]
+
+    if (
+        parsed["conflicting_matchers"]
+        or parsed["missing_arg"]
+        or parsed["disable_passthrough"]
+    ):
+        os.execvp("grep", ["grep"] + color_prefix + argv)
+
+    pattern_specs = parsed["pattern_specs"]
+    positionals = parsed["positionals"]
+
+    if pattern_specs:
+        used_positional_pattern = False
+        files = list(positionals)
+    elif positionals:
+        used_positional_pattern = True
+        pattern_specs = [("e", positionals[0])]
+        files = list(positionals[1:])
+    else:
+        os.execvp("grep", ["grep"] + color_prefix + argv)
+
+    matcher = parsed["matcher"]
+    has_word = parsed["has_word"]
+    has_line = parsed["has_line"]
+
+    need_double_dash = bool(files) and (
+        parsed["saw_double_dash"]
+        or any(f.startswith("-") and f != "-" for f in files)
+    )
+    file_args = (["--"] + files) if need_double_dash else files
+
+    # Fast path: -G or -E without -w or -x needs no pattern rewriting.
+    if matcher in ("G", "E") and not has_word and not has_line:
+        opts = rebuild_options(parsed["items"])
+        if used_positional_pattern:
+            opts.extend(["-e", pattern_specs[0][1]])
+        opts.extend(["-e", "$"])
+        os.execvp("grep", ["grep"] + color_prefix + opts + file_args)
+
+    tmpdir_obj: tempfile.TemporaryDirectory | None = None
+    try:
+        sources = load_pattern_sources(pattern_specs)
+        flat_lines = [line for _, lines in sources for line in lines]
+
+        if matcher == "P":
+            if len(flat_lines) > 1:
+                # Let grep emit its native "the -P option only supports a single pattern" error.
+                os.execvp("grep", ["grep"] + color_prefix + argv)
+
+            opts = rebuild_options(
+                parsed["items"],
+                drop_short={"e", "f", "w", "x"},
+                drop_word_line_long=True,
+                strip_pattern_flags=True,
+            )
+            if not flat_lines:
+                opts.extend(["-e", "$"])
+            else:
+                verbs, body = split_pcre_verbs(flat_lines[0])
+                if has_line:
+                    transformed = f"{verbs}^(?:{body})$|$"
+                elif has_word:
+                    transformed = f"{verbs}(?<!\\w)(?:{body})(?!\\w)|$"
+                else:
+                    transformed = f"{verbs}(?:{body})|$"
+                opts.extend(["-e", transformed])
+            os.execvp("grep", ["grep"] + color_prefix + opts + file_args)
+
+        if has_line:
+            drop_short = {"e", "f", "w", "x"} | ({"F"} if matcher == "F" else set())
+            opts = rebuild_options(
+                parsed["items"],
+                drop_short=drop_short,
+                drop_long_matchers=(matcher == "F"),
+                drop_word_line_long=True,
+                strip_pattern_flags=True,
+            )
+            if matcher == "F":
+                opts.append("-E")
+                wrap = lambda s: f"^({escape_ere(s)})$"
+            elif matcher == "E":
+                wrap = lambda s: f"^({s})$"
+            else:
+                wrap = lambda s: f"^\\({s}\\)$"
+            tmpdir_obj = emit_transformed_sources(opts, sources, wrap, tmpdir_obj)
+            return exec_or_run(["grep"] + color_prefix + opts + file_args, tmpdir_obj)
+
+        # -F without -x, or -w with -G/-E/-F (where -F plain literals also use -E).
+        use_pcre_lookaround = (
+            has_word
+            and flat_lines
+            and (
+                (matcher == "F" and not all(is_word_bounded_literal(s) for s in flat_lines))
+                or (
+                    matcher == "G"
+                    and all(not any(c in BRE_META for c in s) for s in flat_lines)
+                    and not all(is_word_bounded_literal(s) for s in flat_lines)
+                )
+            )
+        )
+        if use_pcre_lookaround:
+            opts = rebuild_options(
+                parsed["items"],
+                drop_short={"G", "F", "e", "f", "w"},
+                drop_long_matchers=True,
+                drop_word_line_long=True,
+                strip_pattern_flags=True,
+            )
+            opts.append("-P")
+            ordered = sorted(flat_lines, key=len, reverse=True)
+            alt = "|".join(escape_ere(s) for s in ordered)
+            ucp = "(*UCP)" if is_utf8_locale() else ""
+            opts.extend(["-e", f"{ucp}(?<!\\w)(?:{alt})(?!\\w)|$"])
+            os.execvp("grep", ["grep"] + color_prefix + opts + file_args)
+
+        if matcher == "F":
+            opts = rebuild_options(
+                parsed["items"],
+                drop_short={"F", "e", "f", "w"},
+                drop_long_matchers=True,
+                drop_word_line_long=True,
+                strip_pattern_flags=True,
+            )
+            opts.append("-E")
+            if has_word and not flat_lines:
+                opts.extend(["-e", "$"])
+                os.execvp("grep", ["grep"] + color_prefix + opts + file_args)
+            wrap = (lambda s: f"\\<({escape_ere(s)})\\>") if has_word else escape_ere
+            tmpdir_obj = emit_transformed_sources(opts, sources, wrap, tmpdir_obj)
+            return exec_or_run(["grep"] + color_prefix + opts + file_args, tmpdir_obj)
+
+        # -w with -G or -E
+        opts = rebuild_options(
+            parsed["items"],
+            drop_short={"e", "f", "w"},
+            drop_word_line_long=True,
+            strip_pattern_flags=True,
+        )
+        wrap = (lambda s: f"\\<({s})\\>") if matcher == "E" else (lambda s: f"\\<\\({s}\\)\\>")
+        tmpdir_obj = emit_transformed_sources(opts, sources, wrap, tmpdir_obj)
+        return exec_or_run(["grep"] + color_prefix + opts + file_args, tmpdir_obj)
+    finally:
+        if tmpdir_obj is not None:
+            tmpdir_obj.cleanup()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

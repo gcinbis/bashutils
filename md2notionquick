@@ -1217,9 +1217,10 @@ def print_usage():
     print()
     print("  markdown-path : Path(s) to markdown file(s). Supports dragging and dropping multiple files.")
     print("                  If omitted, markdown is read from stdin.")
-    print("  chat-share-url: Public ChatGPT, Gemini, Perplexity, or Claude share URL (fetched via chatlink2md).")
+    print("  chat-share-url: ChatGPT, Gemini, Perplexity, or Claude share URL (fetched via chatlink2md).")
     print("  --url <url>   : Explicitly import the given URL via chatlink2md.")
-    print("  --include-thinking / --include-tools / --cdp <endpoint> : Forwarded to chatlink2md when importing URLs.")
+    print("  --include-thinking / --include-tools : Forwarded to chatlink2md when importing URLs.")
+    print("  --browser / --cdp <endpoint> / --cookies <file> : chatlink2md sign-in options for non-public links.")
     print("  --clipboard   : Read markdown from clipboard into a temporary file")
     print("  --webserve <port> [--webpwd <password>] : Start a local web UI on the given port (supports drag & drop + URL import)")
     print()
@@ -1364,11 +1365,11 @@ def main():
     i = 0
     while i < len(raw_args):
         arg = raw_args[i]
-        if arg in ("--include-thinking", "--include-tools"):
+        if arg in ("--include-thinking", "--include-tools", "--browser"):
             chatlink_opts.append(arg)
-        elif arg == "--cdp":
+        elif arg in ("--cdp", "--cookies"):
             if i + 1 >= len(raw_args):
-                print("Error: --cdp requires an endpoint argument")
+                print(f"Error: {arg} requires an argument")
                 sys.exit(1)
             chatlink_opts.extend([arg, raw_args[i + 1]])
             i += 1

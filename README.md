@@ -46,7 +46,7 @@ Gokberk Cinbis, 2018-2026.
 * `git-uniqueid`                                Generate a unique id for the current source code.
 * `git-writehash`                               Write git hash into a file.
 * `gitsyncroot-nomsg-periodic`                  Periodically run gitsyncroot-nomsg in the current repository.
-* `gitpull-periodic`                            Periodically run "git pull" in the current repository.
+* `git-pull-periodic`                           Periodically run "git pull" in the current repository.
 
 ## System utilities
 
@@ -54,6 +54,7 @@ Gokberk Cinbis, 2018-2026.
 * `findgrep`                                    Easy to use find and grep combinator.
 * `gnome-color-temperature`                     Shortcuts to alter Gnome color temperature settings.
 * `gnome-remotedesktop-toggleprompt`            Enable/disable Gnome Shell remote desktop prompt for security purposes.
+* `grep-hl`                                     Highlight grep matches while keeping all text unchanged, with full grep option compatibility.
 * `killapp`                                     Send KILL signal to user processes matching to a regular expression.
 * `mv-addmoddate`                               Add modification date to filename and move to a target directory.
 * `mvln`                                        Move and link shortcut.
