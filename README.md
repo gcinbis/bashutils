@@ -43,6 +43,7 @@ Gokberk Cinbis, 2018-2026.
 * `git-checkhash`                               Check whether the current git hash to make sure the right code-base is being used for evaluating a pre-trained model.
 * `git-find-deleted-file`                       A git shortcut.
 * `git-remember-passwords`                      Wrapper to set-up git password cache easily.
+* `git-rm-repo-only-keep-local`                 Stop tracking a file/directory in git while keeping the local copy; runs safety checks and suggests a .gitignore entry.
 * `git-uniqueid`                                Generate a unique id for the current source code.
 * `git-writehash`                               Write git hash into a file.
 * `gitsyncroot-nomsg-periodic`                  Periodically run gitsyncroot-nomsg in the current repository.

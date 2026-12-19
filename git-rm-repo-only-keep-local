@@ -1,0 +1,129 @@
+#!/bin/bash
+# Author: Gokberk Cinbis
+#
+# Remove a file/directory from the git repository (index) while keeping it on disk.
+
+usage() {
+    echo 'git-rm-repo-only-keep-local [-n|--dry-run] [-y|--yes] <path> [<path> ...]'
+    echo ''
+    echo 'Stop tracking <path> (file or directory) in git, but keep the local copy.'
+    echo 'Equivalent to "git rm -r --cached <path>" with safety checks, a summary,'
+    echo 'and a suggestion for .gitignore so it is not added again by mistake.'
+    echo ''
+    echo '  -n, --dry-run   only report what would be done'
+    echo '  -y, --yes       do not ask for confirmation'
+    echo ''
+    echo 'Note: the removal is staged, not committed. Other clones will DELETE the'
+    echo 'path from their working copy when they pull the resulting commit.'
+}
+
+dry=0; yes=0; paths=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0;;
+        -n|--dry-run) dry=1;;
+        -y|--yes) yes=1;;
+        --) shift; paths+=("$@"); break;;
+        -*) echo "Unknown option: $1" >&2; usage >&2; exit 1;;
+        *) paths+=("$1");;
+    esac
+    shift
+done
+
+if [ ${#paths[@]} -eq 0 ]; then usage >&2; exit 1; fi
+
+top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "ERROR: not inside a git repository" >&2; exit 2; }
+
+# Refuse if a merge/rebase/cherry-pick is in progress with conflicts
+if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+    echo "ERROR: unresolved merge conflicts exist; resolve them first" >&2; exit 3
+fi
+
+status=0
+for p in "${paths[@]}"; do
+    echo "=== $p"
+    p="${p%/}"
+    if [ -z "$p" ]; then echo "ERROR: empty path" >&2; status=4; continue; fi
+
+    # Existence: must exist locally, otherwise "keep local" is meaningless
+    if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+        echo "ERROR: '$p' does not exist locally (nothing to keep). Use 'git rm' instead." >&2
+        status=4; continue
+    fi
+
+    abs=$(realpath -s -- "$p")
+    toplevel=$(realpath -s -- "$top")
+    case "$abs/" in
+        "$toplevel"/*) ;;
+        *) echo "ERROR: '$p' is outside the repository" >&2; status=4; continue;;
+    esac
+    if [ "$abs" = "$toplevel" ]; then
+        echo "ERROR: refusing to untrack the whole repository" >&2; status=4; continue
+    fi
+    rel="${abs#$toplevel/}"
+
+    # Is it tracked?
+    tracked=$(git ls-files -- "$abs")
+    if [ -z "$tracked" ]; then
+        echo "ERROR: '$rel' is not tracked by git; nothing to remove." >&2
+        if git check-ignore -q -- "$abs"; then echo "       (it is already ignored)" >&2; fi
+        status=5; continue
+    fi
+    ntracked=$(printf '%s\n' "$tracked" | wc -l)
+
+    # Submodule / gitlink?
+    if git ls-files -s -- "$abs" | grep -q '^160000'; then
+        echo "ERROR: '$rel' contains a submodule; use 'git submodule deinit' / 'git rm --cached' manually" >&2
+        status=6; continue
+    fi
+
+    # Local modifications / staged changes: warn (they remain in working tree, but are lost from index)
+    changes=$(git status --porcelain -- "$abs" | grep -v '^??')
+    if [ -n "$changes" ]; then
+        echo "WARNING: uncommitted changes under '$rel' (they stay on disk, but won't be in git):"
+        printf '%s\n' "$changes" | sed 's/^/    /'
+    fi
+
+    echo "Tracked files to be removed from git: $ntracked"
+    printf '%s\n' "$tracked" | head -10 | sed 's/^/    /'
+    [ "$ntracked" -gt 10 ] && echo "    ... ($((ntracked-10)) more)"
+    echo "Local copy will be kept."
+
+    if [ $dry -eq 1 ]; then echo "(dry run: nothing changed)"; continue; fi
+
+    if [ $yes -eq 0 ]; then
+        read -r -p "Proceed? [y/N] " ans
+        case "$ans" in y|Y|yes|YES) ;; *) echo "Skipped."; continue;; esac
+    fi
+
+    if ! git rm -r -q --cached -- "$abs"; then
+        echo "ERROR: git rm --cached failed for '$rel'" >&2; status=7; continue
+    fi
+
+    # Verify local copy intact
+    if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+        echo "ERROR: local copy of '$rel' is missing after operation (unexpected)" >&2; status=8; continue
+    fi
+
+    echo "DONE: removed $ntracked file(s) under '$rel' from the git index (staged). Local files are untouched."
+
+    # gitignore suggestion
+    if [ -d "$abs" ]; then pat="/$rel/"; else pat="/$rel"; fi
+    if git check-ignore -q --no-index -- "$abs"; then
+        echo "Note: '$rel' is already matched by an ignore rule; it will stay untracked."
+    else
+        echo ""
+        echo "SUGGESTION: to avoid adding '$rel' to git again by mistake, add it to .gitignore:"
+        echo "    echo '$pat' >> \"$top/.gitignore\""
+        echo "  (or to .git/info/exclude to ignore it only in your clone:"
+        echo "    echo '$pat' >> \"$top/.git/info/exclude\" )"
+    fi
+done
+
+if [ $dry -eq 0 ] && [ $status -eq 0 ]; then
+    echo ""
+    echo "NEXT: review with 'git status', then commit, e.g.:"
+    echo "    git commit -m 'Stop tracking ${paths[*]}'"
+    echo "Warning: collaborators will have the path deleted from their working copy on pulling that commit."
+fi
+exit $status
